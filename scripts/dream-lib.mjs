@@ -1,0 +1,531 @@
+// agy-dream — shared zero-dep primitives: atomic IO, hybrid JSONL/JSON,
+// data-driven policy, secret redaction, subagent checks, and atomic wx PID locks.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/**
+ * Declarative default policy for agy-dream (overridable via `.agents/dream.json`
+ * and `AGY_DREAM_*` environment variables). No hardcoded host paths.
+ */
+export const DEFAULT_POLICY = Object.freeze({
+  auto: true,
+  minHours: 24,
+  minSessions: 5,
+  scanThrottleMs: 10 * 60 * 1000,
+  lockStaleMs: 60 * 60 * 1000,
+  maxSessionsRetained: 50,
+  maxBackupsRetained: 20,
+  maxRunsRetained: 200,
+  maxDeltaLines: 240,
+  maxLineChars: 600,
+  jaccardThreshold: 0.75,
+  maxIndexLines: 200,
+  maxIndexBytes: 25 * 1024,
+  maxShrinkRatio: 0.5,
+  targets: Object.freeze([
+    Object.freeze({ path: "MEMORY.md", kind: "file", mode: "mutable" }),
+    Object.freeze({ path: ".agents/memory", kind: "dir", mode: "mutable" }),
+    Object.freeze({ path: "docs/solutions", kind: "dir", mode: "mutable" }),
+    Object.freeze({ path: "AGENTS.md", kind: "file", mode: "audit-only" }),
+    Object.freeze({ path: "CODING_STANDARDS.md", kind: "file", mode: "audit-only" }),
+    Object.freeze({ path: "REVIEW.md", kind: "file", mode: "audit-only" }),
+    Object.freeze({ path: "CLAUDE.md", kind: "file", mode: "audit-only" }),
+  ]),
+});
+
+const PROTECTED_AUDIT_ONLY = DEFAULT_POLICY.targets.filter((t) => t.mode === "audit-only");
+
+export function stripBom(text) {
+  return typeof text === "string" && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+export function readJsonFileSafe(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(stripBom(fs.readFileSync(filePath, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+export function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const nonce = crypto.randomBytes(4).toString("hex");
+  const tmpPath = `${filePath}.tmp.${process.pid}.${nonce}`;
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+/**
+ * Lock-free append of one JSONL record (O_APPEND). Safe for concurrent Stop hooks.
+ */
+export function appendJsonlSafe(filePath, record) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+}
+
+/**
+ * Crash-resilient JSONL reader: skips blank or malformed lines instead of failing.
+ */
+export function readJsonlSafe(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return [];
+  let raw;
+  try {
+    raw = stripBom(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") out.push(parsed);
+    } catch {
+      // ignore partial or corrupted line
+    }
+  }
+  return out;
+}
+
+export function isSubagentPayload(payload) {
+  if (payload?.isSubagent === true) return true;
+  return typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim().length > 0;
+}
+
+const MAX_FIRST_LINE_BYTES = 256 * 1024;
+const FIRST_LINE_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Detect whether a transcript.jsonl belongs to a spawned subagent conversation
+ * without loading the full file (BOM-safe, bounded up to 256 KiB).
+ */
+export function isSubagentTranscript(transcriptPath) {
+  if (!transcriptPath) return false;
+  try {
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      const chunks = [];
+      let total = 0;
+      let newlineOffset = -1;
+      while (total < MAX_FIRST_LINE_BYTES) {
+        const toRead = Math.min(FIRST_LINE_CHUNK_BYTES, MAX_FIRST_LINE_BYTES - total);
+        const buf = Buffer.alloc(toRead);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, total);
+        if (bytesRead <= 0) break;
+        const slice = buf.subarray(0, bytesRead);
+        const nlIdx = slice.indexOf(0x0a);
+        if (nlIdx !== -1) {
+          chunks.push(slice.subarray(0, nlIdx));
+          newlineOffset = total + nlIdx;
+          break;
+        }
+        chunks.push(slice);
+        total += bytesRead;
+      }
+      if (chunks.length === 0) return false;
+      if (newlineOffset === -1 && total >= MAX_FIRST_LINE_BYTES) return false;
+      const firstLine = stripBom(Buffer.concat(chunks).toString("utf8")).trim();
+      if (!firstLine) return false;
+      const ev = JSON.parse(firstLine);
+      return (
+        ev?.type === "SYSTEM_MESSAGE" &&
+        ev?.source === "SYSTEM" &&
+        String(ev?.content ?? "").includes("not actually sent by the user")
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+export function isWslUncPath(cwd) {
+  if (!cwd || typeof cwd !== "string") return false;
+  const norm = cwd.replace(/\//g, "\\").toLowerCase();
+  return norm.startsWith("\\\\wsl$\\") || norm.startsWith("\\\\wsl.localhost\\");
+}
+
+function normRootKey(dirPath) {
+  return String(dirPath || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+/**
+ * Guard against treating OS, filesystem root, $HOME, or raw temp roots as a project workspace.
+ */
+export function isUnsafeWorkspaceRoot(cwd, homeDir = os.homedir(), env = process.env) {
+  if (!cwd || typeof cwd !== "string") return true;
+  if (isWslUncPath(cwd)) return true;
+  const resolved = path.resolve(cwd);
+  const parsed = path.parse(resolved);
+  if (resolved === parsed.root) return true;
+
+  const norm = normRootKey(resolved);
+  if (homeDir) {
+    const resolvedHome = path.resolve(homeDir);
+    if (norm === normRootKey(resolvedHome)) return true;
+    const homeParent = path.dirname(resolvedHome);
+    if (homeParent && homeParent !== path.parse(homeParent).root) {
+      const base = path.basename(homeParent).toLowerCase();
+      if ((base === "home" || base === "users") && norm === normRootKey(homeParent)) {
+        return true;
+      }
+    }
+  }
+
+  const blocked = new Set([
+    normRootKey(os.tmpdir()),
+    "/tmp",
+    "/var",
+    "/etc",
+    "/usr",
+    "/opt",
+    "/bin",
+    "/sbin",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/home",
+    "/users",
+  ]);
+  for (const key of ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]) {
+    const val = (env?.[key] || "").trim();
+    if (val) blocked.add(normRootKey(val));
+  }
+  return blocked.has(norm);
+}
+
+export function resolveWorkspaceRoot(payload, fallbackCwd = "", opts = {}) {
+  const homeDir = opts.homeDir ?? os.homedir();
+  const env = opts.env ?? process.env;
+  const candidates = [];
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const entry of payload.workspacePaths) {
+      if (typeof entry === "string" && entry.trim()) candidates.push(entry.trim());
+    }
+  }
+  if (typeof payload?.cwd === "string" && payload.cwd.trim()) {
+    candidates.push(payload.cwd.trim());
+  }
+  if (typeof fallbackCwd === "string" && fallbackCwd.trim()) {
+    candidates.push(fallbackCwd.trim());
+  }
+  for (const cand of candidates) {
+    if (isUnsafeWorkspaceRoot(cand, homeDir, env)) continue;
+    return path.resolve(cand);
+  }
+  return "";
+}
+
+export function sha256Text(text) {
+  return crypto
+    .createHash("sha256")
+    .update(String(text ?? ""), "utf8")
+    .digest("hex");
+}
+
+export function workspaceHash(wsRoot) {
+  let norm = path.resolve(wsRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (process.platform === "win32" || /^[a-zA-Z]:\//.test(norm)) {
+    norm = norm.toLowerCase();
+  }
+  return sha256Text(norm).slice(0, 12);
+}
+
+export function resolveWorkspaceDataDir(wsRoot, env = process.env) {
+  const override = (env.AGY_DREAM_DATA_DIR || "").trim();
+  const pluginData = (env.PLUGIN_DATA || "").trim();
+  const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+  const base = override || pluginData || path.join(os.tmpdir(), `agy-dream${uidSuffix}`);
+  return path.join(base, workspaceHash(wsRoot));
+}
+
+function parseBoolEnv(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const v = String(raw).trim().toLowerCase();
+  if (["0", "false", "no", "off"].includes(v)) return false;
+  if (["1", "true", "yes", "on"].includes(v)) return true;
+  return fallback;
+}
+
+function parsePosNum(raw, fallback, { min = 0, max = Number.POSITIVE_INFINITY } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min || n > max) return fallback;
+  return n;
+}
+
+function ensureProtectedAuditOnly(targets) {
+  const result = targets.map((t) => ({ ...t }));
+  const present = new Set(result.filter((t) => t.mode === "audit-only").map((t) => t.path.toLowerCase()));
+  for (const prot of PROTECTED_AUDIT_ONLY) {
+    if (!present.has(prot.path.toLowerCase())) {
+      result.push({ ...prot });
+    }
+  }
+  return result;
+}
+
+function sanitizeTargets(rawTargets, fallbackTargets) {
+  if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
+    return fallbackTargets.map((t) => ({ ...t }));
+  }
+  const clean = [];
+  for (const item of rawTargets) {
+    if (!item || typeof item !== "object" || typeof item.path !== "string" || !item.path.trim()) continue;
+    const mode = item.mode === "audit-only" ? "audit-only" : "mutable";
+    const kind = item.kind === "file" ? "file" : "dir";
+    clean.push({ path: item.path.trim(), kind, mode });
+  }
+  return clean.length > 0 ? ensureProtectedAuditOnly(clean) : fallbackTargets.map((t) => ({ ...t }));
+}
+
+export function loadPolicy(wsRoot, env = process.env) {
+  const repoCfg = wsRoot ? readJsonFileSafe(path.join(wsRoot, ".agents", "dream.json")) : null;
+  const policy = {
+    auto: typeof repoCfg?.auto === "boolean" ? repoCfg.auto : DEFAULT_POLICY.auto,
+    minHours: parsePosNum(repoCfg?.minHours, DEFAULT_POLICY.minHours, { min: 0.01 }),
+    minSessions: Math.floor(parsePosNum(repoCfg?.minSessions, DEFAULT_POLICY.minSessions, { min: 1 })),
+    scanThrottleMs: parsePosNum(repoCfg?.scanThrottleMs, DEFAULT_POLICY.scanThrottleMs, { min: 0 }),
+    lockStaleMs: parsePosNum(repoCfg?.lockStaleMs, DEFAULT_POLICY.lockStaleMs, { min: 1000 }),
+    maxSessionsRetained: Math.floor(
+      parsePosNum(repoCfg?.maxSessionsRetained, DEFAULT_POLICY.maxSessionsRetained, { min: 5 }),
+    ),
+    maxBackupsRetained: Math.floor(
+      parsePosNum(repoCfg?.maxBackupsRetained, DEFAULT_POLICY.maxBackupsRetained, { min: 1 }),
+    ),
+    maxRunsRetained: Math.floor(parsePosNum(repoCfg?.maxRunsRetained, DEFAULT_POLICY.maxRunsRetained, { min: 10 })),
+    maxDeltaLines: Math.floor(parsePosNum(repoCfg?.maxDeltaLines, DEFAULT_POLICY.maxDeltaLines, { min: 20 })),
+    maxLineChars: Math.floor(parsePosNum(repoCfg?.maxLineChars, DEFAULT_POLICY.maxLineChars, { min: 80 })),
+    jaccardThreshold: parsePosNum(repoCfg?.jaccardThreshold, DEFAULT_POLICY.jaccardThreshold, { min: 0.3, max: 1 }),
+    maxIndexLines: Math.floor(parsePosNum(repoCfg?.maxIndexLines, DEFAULT_POLICY.maxIndexLines, { min: 20 })),
+    maxIndexBytes: Math.floor(parsePosNum(repoCfg?.maxIndexBytes, DEFAULT_POLICY.maxIndexBytes, { min: 1024 })),
+    maxShrinkRatio: parsePosNum(repoCfg?.maxShrinkRatio, DEFAULT_POLICY.maxShrinkRatio, { min: 0.05, max: 0.95 }),
+    targets: sanitizeTargets(repoCfg?.targets, DEFAULT_POLICY.targets),
+  };
+
+  policy.auto = parseBoolEnv(env.AGY_DREAM_AUTO, policy.auto);
+  policy.minHours = parsePosNum(env.AGY_DREAM_MIN_HOURS, policy.minHours, { min: 0.01 });
+  policy.minSessions = Math.floor(parsePosNum(env.AGY_DREAM_MIN_SESSIONS, policy.minSessions, { min: 1 }));
+
+  const memOverride = (env.AGY_DREAM_MEMORY || "").trim();
+  if (memOverride) {
+    const parts = memOverride
+      .split(path.delimiter)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      const customMutable = parts.map((p) => {
+        const abs = wsRoot ? path.resolve(wsRoot, p) : path.resolve(p);
+        let kind = "dir";
+        try {
+          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) kind = "file";
+        } catch {
+          // keep default dir
+        }
+        return { path: p, kind, mode: "mutable" };
+      });
+      const auditOnly = policy.targets.filter((t) => t.mode === "audit-only");
+      policy.targets = ensureProtectedAuditOnly([...customMutable, ...auditOnly]);
+    }
+  }
+
+  return policy;
+}
+
+function shannonEntropy(str) {
+  const counts = new Map();
+  for (const ch of str) {
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+  }
+  let ent = 0;
+  const len = str.length;
+  for (const c of counts.values()) {
+    const p = c / len;
+    ent -= p * Math.log2(p);
+  }
+  return ent;
+}
+
+const KNOWN_SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/g,
+  /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|sk_(?:live|test)_|pk_(?:live|test)_|rk_(?:live|test)_|AIza|xox[baprs]-|tvly-|jina_|keen_)[A-Za-z0-9_-]{12,}\b/g,
+  /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?([^\s"',;]{8,})["']?/gi,
+];
+
+const HEX_ONLY_RE = /^[0-9a-f]{24,64}$/i;
+const PATH_LIKE_RE = /[\\/]/;
+
+/**
+ * Scrub known secret formats and high-entropy standalone tokens before
+ * persisting transcript deltas or feeding semantic consolidation.
+ */
+export function redactSecrets(input) {
+  if (typeof input !== "string" || !input) return "";
+  let out = input;
+  out = out.replace(KNOWN_SECRET_PATTERNS[0], "[REDACTED_PRIVATE_KEY]");
+  out = out.replace(KNOWN_SECRET_PATTERNS[1], "$1 [REDACTED_TOKEN]");
+  out = out.replace(KNOWN_SECRET_PATTERNS[2], "[REDACTED_KEY]");
+  out = out.replace(KNOWN_SECRET_PATTERNS[3], "$1$2[REDACTED]");
+
+  out = out.replace(/\b[A-Za-z0-9_-]{28,}\b/g, (tok) => {
+    if (HEX_ONLY_RE.test(tok) || PATH_LIKE_RE.test(tok)) return tok;
+    if (tok.includes("__") || /^CORTEX_STEP_TYPE_/.test(tok)) return tok;
+    const hasUpper = /[A-Z]/.test(tok);
+    const hasLower = /[a-z]/.test(tok);
+    const hasDigit = /[0-9]/.test(tok);
+    if (hasUpper && hasLower && hasDigit && shannonEntropy(tok) >= 4.2) {
+      return "[REDACTED_HIGH_ENTROPY]";
+    }
+    return tok;
+  });
+  return out;
+}
+
+export function defaultIsProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export function isLockHeld(
+  lockPath,
+  nowMs = Date.now(),
+  staleMs = DEFAULT_POLICY.lockStaleMs,
+  isAlive = defaultIsProcessAlive,
+) {
+  try {
+    const st = fs.statSync(lockPath);
+    const body = stripBom(fs.readFileSync(lockPath, "utf8")).trim();
+    const holderPid = Number.parseInt(body, 10);
+    return Number.isInteger(holderPid) && holderPid > 0 && nowMs - st.mtimeMs < staleMs && isAlive(holderPid);
+  } catch {
+    return false;
+  }
+}
+
+export function lastConsolidatedPathFor(lockPath) {
+  return path.join(path.dirname(lockPath), ".last-consolidated");
+}
+
+/**
+ * Cheap single-stat read of last successful consolidation timestamp.
+ * Kept separate from `.consolidate-lock` so a crashed worker never triggers the 24h time gate.
+ */
+export function readLastConsolidatedAt(dataDirOrLockPath) {
+  const target =
+    path.basename(dataDirOrLockPath) === ".consolidate-lock"
+      ? lastConsolidatedPathFor(dataDirOrLockPath)
+      : path.join(dataDirOrLockPath, ".last-consolidated");
+  try {
+    return fs.statSync(target).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Atomic O_CREAT|O_EXCL PID lock acquisition with dead-PID and stale-mtime reclaim.
+ */
+export function tryAcquireLock(lockPath, opts = {}) {
+  const nowMs = opts.nowMs ?? Date.now();
+  const staleMs = opts.staleMs ?? DEFAULT_POLICY.lockStaleMs;
+  const pid = opts.pid ?? process.pid;
+  const isAlive = opts.isAlive ?? defaultIsProcessAlive;
+
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, `${pid}\n`, 0, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      const d = new Date(nowMs);
+      try {
+        fs.utimesSync(lockPath, d, d);
+      } catch {
+        // ignore utimes error
+      }
+      return { acquired: true };
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        return { acquired: false, reason: "io_error" };
+      }
+    }
+
+    // Lock exists: inspect holder PID and age
+    try {
+      const st = fs.statSync(lockPath);
+      const body = stripBom(fs.readFileSync(lockPath, "utf8")).trim();
+      const holderPid = Number.parseInt(body, 10);
+      if (Number.isInteger(holderPid) && holderPid > 0 && nowMs - st.mtimeMs < staleMs && isAlive(holderPid)) {
+        return { acquired: false, reason: "held", holderPid };
+      }
+      // Dead PID or stale lock: unlink and retry atomic wx once
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      return { acquired: false, reason: "race" };
+    }
+  }
+
+  return { acquired: false, reason: "race" };
+}
+
+/**
+ * Mark consolidation as succeeded (touch `.last-consolidated` to nowMs) and release `.consolidate-lock`.
+ */
+export function commitLock(lockPath, opts = {}) {
+  const nowMs = opts.nowMs ?? Date.now();
+  const stampPath = lastConsolidatedPathFor(lockPath);
+  try {
+    fs.mkdirSync(path.dirname(stampPath), { recursive: true });
+    fs.writeFileSync(stampPath, "", "utf8");
+    const d = new Date(nowMs);
+    fs.utimesSync(stampPath, d, d);
+  } catch {
+    // best-effort fail-open
+  }
+  try {
+    fs.rmSync(lockPath, { force: true });
+  } catch {
+    // best-effort fail-open
+  }
+}
+
+/**
+ * Release `.consolidate-lock` on failure without touching `.last-consolidated`
+ * so retries are never blocked by the time gate.
+ */
+export function rollbackLock(lockPath) {
+  try {
+    fs.rmSync(lockPath, { force: true });
+  } catch {
+    // best-effort fail-open
+  }
+}

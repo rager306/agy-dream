@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-dream",
+  "displayName": "AGY Dream",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "description": "Zero-dependency sleep-time memory consolidation for Antigravity workspaces: gated Stop mechanical drift audit + redacted transcript delta, read-only SessionStart hint, and on-demand /dream 4-phase consolidation with staged apply and backup/restore.",
+  "suggestedPrompts": [
+    "Run /dream to audit project memory drift and review proposed consolidations",
+    "Show the latest dream drift report and transcript delta for this workspace",
+    "Restore the latest applied dream backup for this workspace"
+  ],
+  "author": {
+    "name": "Aleksei Podolinnyi",
+    "url": "https://github.com/rager306"
+  },
+  "homepage": "https://github.com/rager306/agy-dream",
+  "repository": "https://github.com/rager306/agy-dream",
+  "license": "MIT",
+  "keywords": ["memory", "consolidation", "sleep-time", "dream", "drift-audit", "zero-dep"]
+}

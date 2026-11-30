@@ -1,0 +1,75 @@
+# AGY Dream (`agy-dream`)
+
+Zero-dependency sleep-time memory consolidation for **Google Antigravity** workspaces (Ubuntu CLI `agy`, Windows IDE/App, and Windows + Ubuntu WSL).
+
+Synthesizes proven mechanisms from *Sleep-time Compute* (`arXiv:2504.13171`), Anthropic Managed Agents Dreams, Claude Code `autoDream`, and `ce-compound` cheapest-durable-form discipline into pure Node.js ESM (`>= 20`) with **zero external runtimes** (no Python, no pip, no database, no custom `agents/*.md` 4x quota overhead).
+
+## Install & Update
+
+No manual `git clone` required. Re-running `agy plugin install` atomically updates to the latest commit while preserving your `enabled/disabled` state.
+
+### Ubuntu CLI (`agy`) and Ubuntu WSL
+
+```bash
+agy plugin install https://github.com/rager306/agy-dream
+```
+
+### Windows (PowerShell — Antigravity CLI, App & IDE)
+
+```powershell
+agy plugin install https://github.com/rager306/agy-dream
+```
+
+> **Windows IDE + Remote-WSL note:** Windows (`%USERPROFILE%\.gemini\config\plugins\`) and Ubuntu WSL (`~/.gemini/config/plugins/`) have separate home directories. Run `agy plugin install` independently inside each OS boundary; never symlink plugins across `/mnt/c/`.
+
+## Architecture
+
+### Two-Tier Split
+1. **Tier 1 — Mechanical Drift Audit & Redacted Delta (`$0`, Node ESM):**
+   - `Stop` hook appends `{ conversationId, transcriptPath, lastSeenAt }` to workspace-scoped `sessions.jsonl` (lock-free `O_APPEND`, `<3 ms`), skipping subagents, unsafe OS/home roots, and Windows WSL UNC paths.
+   - Cheapest-first gate funnel (`>= 24h` via `.last-consolidated` mtime -> `10 min` scan throttle -> `>= 5` new workspace sessions -> separate `.consolidate-lock` PID+`mtime` lock with 1h stale guard and failure rollback) spawns a **detached** worker (`dream-audit.mjs --worker`) so `Stop` never blocks.
+   - Extracts incremental high-signal turns from Antigravity `transcript.jsonl` (redacting secrets before storage) into standard `delta-latest.jsonl` (`{ role, content, ts, citation: "<cid>:<step>" }`).
+   - Runs 5 deterministic live-repo checks: dead local links (ignoring inline code and non-file URI schemes), unanchored relative dates, normalized Jaccard duplicates, `MEMORY.md` size cap (`<= 200 lines / 25 KB`), and `docs/solutions/*.md` frontmatter hygiene (exempting `README.md`/`MEMORY.md` indexes).
+2. **Tier 2 — On-Demand `/dream` Semantic Consolidation (`1x` AGY quota):**
+   - `SessionStart` reads only `dream-digest.json` (`<2 ms`) and surfaces a single concise `injectSteps` hint once when actionable findings exist.
+   - Invoking `/dream` runs the 4-phase consolidation (`Orient -> Gather -> Consolidate -> Prune & Stage`) in a fresh built-in `research`/`self` subagent (or inline in standalone IDE) over the compact digest and delta.
+   - `dream-audit.mjs apply` enforces authority separation (`AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md` are `audit-only`), canonical realpath & symlink rejection, SHA-256 optimistic concurrency, bounded shrink (`<= 50%`), tombstone non-resurrection, bounded backups (`maxBackupsRetained: 20`) under `PLUGIN_DATA`, and 1-command `restore`.
+
+## Persistence Layout (`PLUGIN_DATA/<ws-hash>/`)
+
+- **JSONL (bounded append/stream):** `sessions.jsonl` (`maxSessionsRetained: 50`), `delta-latest.jsonl` (`maxDeltaLines: 240`), `runs.jsonl` (`maxRunsRetained: 200`), `tombstones.jsonl`
+- **JSON (atomic snapshot):** `dream-digest.json`, `cursor.json`
+- **Markdown / Lock / Backups:** `dream-report.md`, `.consolidate-lock`, `.last-consolidated`, `backups/<backupId>/` (`maxBackupsRetained: 20`)
+
+## Configuration (`.agents/dream.json` or Env)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGY_DREAM_AUTO` | `1` | Set to `0` / `false` / `off` to disable detached `Stop` auto-audit |
+| `AGY_DREAM_MIN_HOURS` | `24` | Minimum hours between automatic background audits |
+| `AGY_DREAM_MIN_SESSIONS` | `5` | Minimum distinct new workspace sessions required to trigger |
+| `AGY_DREAM_MEMORY` | `MEMORY.md`, `.agents/memory`, `docs/solutions` | Custom mutable target path(s), separated by OS path delimiter |
+| `AGY_DREAM_DATA_DIR` | `PLUGIN_DATA` or `os.tmpdir()` | Override writable workspace state directory |
+
+Additional retention and audit thresholds (`maxBackupsRetained`, `maxRunsRetained`, `maxSessionsRetained`, `maxDeltaLines`, `jaccardThreshold`, `maxIndexLines`, `maxIndexBytes`, `maxShrinkRatio`, `targets`) are configurable in `.agents/dream.json`.
+
+## CLI Commands
+
+```sh
+node scripts/dream-audit.mjs audit --workspace . --json
+node scripts/dream-audit.mjs status --workspace . --json
+node scripts/dream-audit.mjs ingest <path/to/transcript.jsonl> --workspace .
+node scripts/dream-audit.mjs export --format jsonl --workspace .
+node scripts/dream-audit.mjs apply --plan <plan.json> --workspace . --json
+node scripts/dream-audit.mjs restore latest --workspace . --json
+node scripts/dream-audit.mjs tombstone <id-or-sha256> --reason "keep" --workspace .
+node scripts/dream-audit.mjs tombstone --text "- Deprecated bullet" --reason "forgotten" --workspace .
+```
+
+## Development & Verification
+
+```bash
+biome ci --error-on-warnings .
+node --test tests/*.test.mjs
+agy plugin validate --strict .
+```

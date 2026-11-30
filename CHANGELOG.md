@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to `agy-dream` are documented in this file.
+
+## [1.0.0] - 2026-11-30
+
+### Added
+- Graduated `agy-dream` to standalone public repository `rager306/agy-dream` with Ubuntu + Windows GitHub Actions CI, MIT `LICENSE`, `.gitattributes`, `biome.json`, and 1-command `agy plugin install https://github.com/rager306/agy-dream`.
+- Added declarative retention caps (`maxBackupsRetained: 20` and `maxRunsRetained: 200` in `DEFAULT_POLICY` / `.agents/dream.json`) to prune excess backup directories on `apply` and compact `runs.jsonl` inside the locked worker.
+- Added stack-agnostic `export [--format jsonl|json|markdown] [--out <file>]` CLI subcommand (`schema: "agy-dream.export/v1"`) for piping redacted findings and session deltas into external knowledge-graph pipelines or CI tools.
+- Documented exact cross-platform `<plugin-root>` locations in `skills/dream/SKILL.md`.
+
+### Fixed
+- Hardened symlink containment tests for non-privileged Windows CI runners (testing directory junctions on Windows plus graceful `EPERM` handling for file symlinks).
+
+## [0.3.0] - 2026-11-30
+
+### Fixed
+- Fixed false-positive `tool_error` extraction on real Antigravity `transcript.jsonl` files: `dream-extract.mjs` now checks structured `status === "ERROR"` / `ev.error`, strips repeated `Created At`/`Completed At` headers, skips `read_file` `"Showing lines ..."` outputs, and matches `"Encountered error in step execution"`.
+- Fixed truncated/recreated transcript re-reads in `dream-extract.mjs`: `readJsonlIncremental` signals `reset: true` when `startOffset > st.size` so `extractSessionDelta` resets `baseStep` to `-1` instead of dropping steps `0..prev.step`.
+- Fixed Markdown drift audit false positives in `dream-audit.mjs`: stripped inline code spans before `dead-path` and `relative-date` checks, ignored non-`file:` URI schemes (such as `vscode://`, `obsidian://`, `ftp://`) while preserving Windows drive paths, and exempted `README.md`/`MEMORY.md` indexes under `docs/solutions/`.
+- Fixed `restoreBackup` to keep `dream-digest.json` `sourceHashes` in sync after restoring or deleting files, and to return `E_NO_BACKUPS` when `backups/` is empty.
+- Guarded `resolveWorkspaceRoot` against unsafe OS, `$HOME`, filesystem root, and raw temp directories (`isUnsafeWorkspaceRoot`).
+- Fixed `parseCliArgs` to accept flags before or after the subcommand, allow empty `--reason ""`, and exit with code `2` on unknown flags/subcommands or missing option values.
+- Aligned `README.md` (`.last-consolidated mtime`, `Prune & Stage`) and added root `MEMORY.md` to `DEFAULT_POLICY.targets` to match `skills/dream/SKILL.md`.
+
+### Added
+- Added `ingest <transcript.jsonl> [--id <cid>]` CLI subcommand for cold-start session registration before `Stop` hooks accumulate history.
+- Added `tombstone --text "<line>"` support to hash rejected memory lines directly from the CLI.
+- Enriched `status` output with `distinctSessions`, `pendingSessions`, `lastConsolidatedAt`, `lockHeld`, `tombstonesCount`, `deltaRecords`, and `backupsCount`.
+
+## [0.2.1] - 2026-11-30
+
+### Fixed
+- Fixed partial-line loss in `dream-extract.mjs` (`readJsonlIncremental` now leaves `nextOffset` unchanged when a trailing line lacks a newline and fails `JSON.parse`).
+- Synchronized `applyChanges` and `restoreBackup` on `.consolidate-lock` and reset cumulative `dream-digest.json` delta counters after `apply`.
+- Fixed off-by-one session counting in `handleStop` (triggers on the `minSessions`-th distinct session) and bounded `sessions.jsonl` growth when `AGY_DREAM_AUTO=0`.
+- Wired `--worker` flag in `dream-audit.mjs` to keep detached workers quiet on stdout.
+
+### Added
+- Integrated `ce-compound` cheapest-durable-form ladder, counterfactual filter, and test/lint retirement rules into `skills/dream/SKILL.md`.
+- Added minimal SVG icon (`assets/logo.svg`) referenced by `plugin.json`.
+
+## [0.2.0] - 2026-11-30
+
+### Changed
+- Replaced the external `agentdream` Python CLI wrapper with a pure zero-dependency Node.js ESM two-tier consolidation architecture (`scripts/dream-lib.mjs`, `scripts/dream-extract.mjs`, `scripts/dream-audit.mjs`, `scripts/dream-hook.mjs`).
+- Moved automatic trigger from blocking `SessionStart` to a `<5 ms` cheapest-first gated `Stop` hook (`>= 24h`, `10 min` scan throttle, `>= 5` distinct sessions, PID+`mtime` lock with failure rollback) spawning a detached worker.
+- Converted `SessionStart` into a `<2 ms` read-only notifier emitting a valid Antigravity `injectSteps` single-line hint once per unread digest.
+- Adopted hybrid JSONL/JSON persistence under `PLUGIN_DATA/<ws-hash>/`: lock-free `O_APPEND` `sessions.jsonl`, `delta-latest.jsonl`, `runs.jsonl`, `tombstones.jsonl` plus atomic `dream-digest.json` and `cursor.json`.
+
+### Added
+- Native incremental Antigravity `transcript.jsonl` delta extractor with pre-LLM secret redaction and `<cid>:<step>` citations.
+- Tier-1 deterministic drift auditor checking live repository paths (`dead-path`), unanchored relative dates (`relative-date`), normalized Jaccard duplicates (`duplicate-note`), `MEMORY.md` caps (`index-cap`), and `docs/solutions/*.md` frontmatter (`frontmatter-invalid`).
+- Safe `apply` / `restore` / `tombstone` / `status` CLI enforcing authority separation (`audit-only` protection for `AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md`), SHA-256 optimistic concurrency, bounded shrink guard (`<= 50%`), tombstone non-resurrection, and automatic backups.
+- Tier-2 `/dream` skill running 4-phase consolidation in a fresh built-in `research`/`self` subagent (`1x` quota) with standalone IDE inline fallback.
+- Comprehensive `node:test` test matrix (`dream-lib.test.mjs`, `dream-audit.test.mjs`, `manifests.test.mjs`) including live hit/miss execution of `hooks.json` inline ESM loaders.
+
+### Removed
+- Removed broken `hooks/dream-run.mjs` and false-positive `tests/dream-run.test.mjs`.
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- Initial draft scaffold wrapping external `agentdream` CLI.

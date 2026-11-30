@@ -1,0 +1,232 @@
+// agy-dream — workspace-scoped incremental Antigravity transcript extractor.
+// Reads sessions tracked in sessions.jsonl, seeks incrementally by byte offset
+// and step watermark in cursor.json, filters high-signal turns, redacts secrets,
+// and emits standard JSONL records ({ role, content, ts, citation: "<cid>:<step>" }).
+import fs from "node:fs";
+import { isSubagentTranscript, readJsonlSafe, redactSecrets, stripBom, writeFileAtomic } from "./dream-lib.mjs";
+
+const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
+const META_BLOCK_RE = /<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>/gi;
+const STEP_META_PREFIX_RE = /^(?:(?:Created|Completed)\s+At:\s*[^\r\n]*\r?\n)+/i;
+const READ_FILE_OUTPUT_RE = /^Showing lines \d+-\d+ of \d+/m;
+const REAL_CMD_ERROR_RE =
+  /(?:(?:^|\n)Command exited with code [1-9]\d*\b|Encountered error in (?:step|tool) execution|rejected by transport)/;
+
+function stripStepMetaPrefix(text) {
+  return String(text ?? "")
+    .replace(STEP_META_PREFIX_RE, "")
+    .trim();
+}
+
+/**
+ * Deduplicate and compact append-only sessions.jsonl inside the locked worker.
+ * Keeps the newest entry per conversationId, bounded to maxRetained.
+ */
+export function compactSessionsJsonl(sessionsPath, maxRetained = 50) {
+  const raw = readJsonlSafe(sessionsPath);
+  if (raw.length === 0) return [];
+
+  const byId = new Map();
+  for (const row of raw) {
+    const cid = typeof row?.conversationId === "string" ? row.conversationId.trim() : "";
+    const tp = typeof row?.transcriptPath === "string" ? row.transcriptPath.trim() : "";
+    if (!cid || !tp) continue;
+    const seen = Number(row.lastSeenAt) || 0;
+    const prev = byId.get(cid);
+    if (!prev || seen >= prev.lastSeenAt) {
+      byId.set(cid, { conversationId: cid, transcriptPath: tp, lastSeenAt: seen });
+    }
+  }
+
+  const compacted = [...byId.values()].sort((a, b) => a.lastSeenAt - b.lastSeenAt).slice(-Math.max(1, maxRetained));
+
+  if (compacted.length !== raw.length) {
+    const content = compacted.map((r) => JSON.stringify(r)).join("\n") + (compacted.length ? "\n" : "");
+    writeFileAtomic(sessionsPath, content);
+  }
+  return compacted;
+}
+
+function truncateText(text, maxChars) {
+  const clean = String(text ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(20, maxChars - 14)).trimEnd()}...[truncated]`;
+}
+
+function extractUserContent(raw) {
+  const text = String(raw ?? "");
+  const match = USER_REQUEST_RE.exec(text);
+  const body = match ? match[1] : text.replace(META_BLOCK_RE, "");
+  const trimmed = body.trim();
+  if (!trimmed || trimmed === "/compact") return "";
+  return trimmed;
+}
+
+function normalizeCursorEntry(raw) {
+  if (Number.isInteger(raw)) return { step: raw, offset: 0 };
+  if (raw && typeof raw === "object") {
+    return {
+      step: Number.isInteger(raw.step) ? raw.step : -1,
+      offset: Number.isInteger(raw.offset) && raw.offset >= 0 ? raw.offset : 0,
+    };
+  }
+  return { step: -1, offset: 0 };
+}
+
+/**
+ * Read complete JSONL rows starting from `startOffset` bytes, advancing `endOffset`
+ * only past complete newline-terminated lines so partial writes are never lost.
+ */
+function readJsonlIncremental(filePath, startOffset = 0) {
+  const st = fs.statSync(filePath);
+  const reset = startOffset > st.size;
+  const effectiveOffset = reset ? 0 : startOffset;
+  const remaining = st.size - effectiveOffset;
+  if (remaining <= 0) return { rows: [], nextOffset: effectiveOffset, reset };
+
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.alloc(remaining);
+    const bytesRead = fs.readSync(fd, buf, 0, remaining, effectiveOffset);
+    if (bytesRead <= 0) return { rows: [], nextOffset: effectiveOffset, reset };
+    const slice = buf.subarray(0, bytesRead);
+    const lastNl = slice.lastIndexOf(0x0a);
+    if (lastNl === -1) {
+      const candidate = (effectiveOffset === 0 ? stripBom(slice.toString("utf8")) : slice.toString("utf8")).trim();
+      if (!candidate) return { rows: [], nextOffset: effectiveOffset, reset };
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === "object") {
+          return { rows: [parsed], nextOffset: effectiveOffset + bytesRead, reset };
+        }
+      } catch {
+        // Incomplete trailing line without newline — keep offset unchanged for next read
+      }
+      return { rows: [], nextOffset: effectiveOffset, reset };
+    }
+
+    const completeBuf = slice.subarray(0, lastNl + 1);
+    const nextOffset = effectiveOffset + completeBuf.length;
+
+    const text = effectiveOffset === 0 ? stripBom(completeBuf.toString("utf8")) : completeBuf.toString("utf8");
+    const rows = [];
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") rows.push(parsed);
+      } catch {
+        // skip malformed line
+      }
+    }
+    return { rows, nextOffset, reset };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Extract high-signal redacted turns from Antigravity transcript.jsonl files
+ * incrementally using cursor = { [cid]: { step, offset } }.
+ */
+export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
+  const maxDeltaLines = policy.maxDeltaLines ?? 240;
+  const maxLineChars = policy.maxLineChars ?? 600;
+  const nextCursor = { ...(cursor && typeof cursor === "object" ? cursor : {}) };
+  const records = [];
+  let sessionsScanned = 0;
+  let sessionsWithNewSteps = 0;
+
+  for (const sess of sessions) {
+    if (!sess?.conversationId || !sess?.transcriptPath || !fs.existsSync(sess.transcriptPath)) continue;
+    if (isSubagentTranscript(sess.transcriptPath)) continue;
+
+    const prev = normalizeCursorEntry(nextCursor[sess.conversationId]);
+    let rows;
+    let nextOffset;
+    let wasReset = false;
+    try {
+      const res = readJsonlIncremental(sess.transcriptPath, prev.offset);
+      rows = res.rows;
+      nextOffset = res.nextOffset;
+      wasReset = res.reset === true;
+    } catch {
+      continue;
+    }
+
+    sessionsScanned += 1;
+    const baseStep = wasReset ? -1 : prev.step;
+    let maxStep = baseStep;
+    let addedForSession = 0;
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const ev = rows[i];
+      const stepIdx = Number.isInteger(ev.step_index) ? ev.step_index : baseStep + 1 + i;
+      if (stepIdx <= baseStep) continue;
+      if (stepIdx > maxStep) maxStep = stepIdx;
+
+      const ts = typeof ev.created_at === "string" ? ev.created_at : "";
+      const citation = `${sess.conversationId}:${stepIdx}`;
+
+      if (ev.type === "USER_INPUT") {
+        const body = extractUserContent(ev.content);
+        if (!body) continue;
+        records.push({
+          role: "user",
+          content: redactSecrets(truncateText(body, maxLineChars)),
+          ts,
+          citation,
+        });
+        addedForSession += 1;
+      } else if (ev.type === "PLANNER_RESPONSE") {
+        const rawOut = typeof ev.response === "string" ? ev.response : typeof ev.content === "string" ? ev.content : "";
+        const body = rawOut.trim();
+        if (!body) continue;
+        records.push({
+          role: "assistant",
+          content: redactSecrets(truncateText(body, maxLineChars)),
+          ts,
+          citation,
+        });
+        addedForSession += 1;
+      } else if (ev.type === "GENERIC") {
+        const status = String(ev.status || "").toUpperCase();
+        const errField = typeof ev.error === "string" ? ev.error.trim() : "";
+        const stripped = stripStepMetaPrefix(typeof ev.content === "string" ? ev.content : "");
+        let errText = "";
+        if (status === "ERROR" || errField) {
+          errText = errField || stripped;
+        } else if (stripped && !READ_FILE_OUTPUT_RE.test(stripped) && REAL_CMD_ERROR_RE.test(stripped)) {
+          errText = stripped;
+        }
+        if (!errText) continue;
+        records.push({
+          role: "tool_error",
+          content: redactSecrets(truncateText(errText, Math.min(maxLineChars, 360))),
+          ts,
+          citation,
+        });
+        addedForSession += 1;
+      }
+    }
+
+    if (wasReset || maxStep > prev.step || nextOffset !== prev.offset) {
+      nextCursor[sess.conversationId] = { step: maxStep, offset: nextOffset };
+      if (addedForSession > 0) sessionsWithNewSteps += 1;
+    }
+  }
+
+  const trimmed = records.length > maxDeltaLines ? records.slice(-maxDeltaLines) : records;
+  return {
+    records: trimmed,
+    totalExtracted: records.length,
+    nextCursor,
+    sessionsScanned,
+    sessionsWithNewSteps,
+  };
+}
