@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.0.2] - 2026-11-30
+
+### Added
+- Added dynamic `pluginVersion` (read from `plugin.json` via `readPluginVersion`) to `runs.jsonl`, `dream-digest.json`, `dream-report.md`, `status`, `export` metadata, and the `SessionStart` `[Dream agy-dream@<version>]` hint so logs always show which plugin version produced them.
+
 ## [1.0.1] - 2026-11-30
 
 ### Fixed

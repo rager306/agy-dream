@@ -14,6 +14,7 @@ import {
   readJsonFileSafe,
   readJsonlSafe,
   readLastConsolidatedAt,
+  readPluginVersion,
   resolveWorkspaceDataDir,
   rollbackLock,
   sha256Text,
@@ -21,6 +22,8 @@ import {
   tryAcquireLock,
   writeFileAtomic,
 } from "./dream-lib.mjs";
+
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 
 const IGNORE_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", "target"]);
 const NOTE_EXTS = new Set([".md", ".markdown", ".txt"]);
@@ -431,9 +434,11 @@ export function auditWorkspace(wsRoot, policy, opts = {}) {
 }
 
 export function renderMarkdownReport(digest) {
+  const version = digest.pluginVersion || PLUGIN_VERSION;
   const lines = [
     "# AGY Dream — Mechanical Drift Report",
     "",
+    `- **Plugin:** agy-dream@${version}`,
     `- **Generated:** ${digest.ranAt}`,
     `- **Scanned files:** ${digest.scannedFiles.length}`,
     `- **Sessions scanned:** ${digest.delta.sessionsScanned} (new signal: ${digest.delta.sessionsWithNewSteps}, delta lines: ${digest.delta.recordCount})`,
@@ -558,6 +563,7 @@ export function runDreamCycle({
     const ranAt = new Date(nowMs).toISOString();
     const digest = {
       schemaVersion: 1,
+      pluginVersion: PLUGIN_VERSION,
       ranAt,
       surfaced: false,
       cursorReadError: cursorUnreadable,
@@ -588,6 +594,7 @@ export function runDreamCycle({
     writeFileAtomic(reportPath, renderMarkdownReport(digest));
     appendJsonlSafe(runsPath, {
       type: "audit",
+      pluginVersion: PLUGIN_VERSION,
       ranAt,
       findings: digest.findings.length,
       sessionsScanned: delta.sessionsScanned,
@@ -828,6 +835,7 @@ export function applyChanges({
 
     appendJsonlSafe(path.join(resolvedDataDir, "runs.jsonl"), {
       type: "apply",
+      pluginVersion: PLUGIN_VERSION,
       ranAt: new Date(nowMs).toISOString(),
       backupId,
       files: validated.map((v) => v.relPath),
@@ -921,6 +929,7 @@ export function restoreBackup({ wsRoot, dataDir, backupId = "latest", nowMs = Da
 
     appendJsonlSafe(path.join(resolvedDataDir, "runs.jsonl"), {
       type: "restore",
+      pluginVersion: PLUGIN_VERSION,
       ranAt: new Date(nowMs).toISOString(),
       backupId: targetId,
       files: restored,
@@ -997,6 +1006,7 @@ export function exportBundle({ wsRoot, dataDir, format = "jsonl" }) {
   const findings = Array.isArray(digest?.findings) ? digest.findings : [];
   const meta = {
     schema: "agy-dream.export/v1",
+    pluginVersion: digest?.pluginVersion || PLUGIN_VERSION,
     workspace: path.basename(path.resolve(wsRoot)),
     ranAt: digest?.ranAt || null,
     findingsCount: findings.length,
@@ -1136,6 +1146,7 @@ export function runCli(argv = process.argv.slice(2)) {
         // ignore
       }
       const out = {
+        pluginVersion: PLUGIN_VERSION,
         workspace: opts.workspace,
         dataDir,
         sessionsLogged: sessions.length,

@@ -654,9 +654,14 @@ test("retention caps prune excess backups/runs and exportBundle emits jsonl, jso
     // Export bundle formats
     const expJsonl = exportBundle({ wsRoot: ws, dataDir, format: "jsonl" });
     assert.equal(expJsonl.ok, true);
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
     const metaRow = JSON.parse(expJsonl.content.trim().split(/\r?\n/)[0]);
     assert.equal(metaRow.schema, "agy-dream.export/v1");
     assert.equal(metaRow.kind, "meta");
+    assert.equal(metaRow.pluginVersion, manifestVer);
+    assert.equal(c.digest.pluginVersion, manifestVer);
+    const lastRunRow = readJsonlSafe(runsPath).at(-1);
+    assert.equal(lastRunRow.pluginVersion, manifestVer);
 
     const expJson = exportBundle({ wsRoot: ws, dataDir, format: "json" });
     assert.equal(expJson.ok, true);
@@ -665,6 +670,7 @@ test("retention caps prune excess backups/runs and exportBundle emits jsonl, jso
     const expMd = exportBundle({ wsRoot: ws, dataDir, format: "markdown" });
     assert.equal(expMd.ok, true);
     assert.match(expMd.content, /# AGY Dream/);
+    assert.ok(expMd.content.includes(`agy-dream@${manifestVer}`));
 
     assert.equal(exportBundle({ wsRoot: ws, dataDir, format: "xml" }).code, "E_INVALID_FORMAT");
 
