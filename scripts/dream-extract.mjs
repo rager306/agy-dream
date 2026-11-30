@@ -3,7 +3,14 @@
 // and step watermark in cursor.json, filters high-signal turns, redacts secrets,
 // and emits standard JSONL records ({ role, content, ts, citation: "<cid>:<step>" }).
 import fs from "node:fs";
-import { isSubagentTranscript, readJsonlSafe, redactSecrets, stripBom, writeFileAtomic } from "./dream-lib.mjs";
+import {
+  DEFAULT_POLICY,
+  isSubagentTranscript,
+  readJsonlSafe,
+  redactSecrets,
+  stripBom,
+  writeFileAtomic,
+} from "./dream-lib.mjs";
 
 const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
 const META_BLOCK_RE = /<(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|CONTEXT_SUMMARY)>/gi;
@@ -22,7 +29,7 @@ function stripStepMetaPrefix(text) {
  * Deduplicate and compact append-only sessions.jsonl inside the locked worker.
  * Keeps the newest entry per conversationId, bounded to maxRetained.
  */
-export function compactSessionsJsonl(sessionsPath, maxRetained = 50) {
+export function compactSessionsJsonl(sessionsPath, maxRetained = DEFAULT_POLICY.maxSessionsRetained) {
   const raw = readJsonlSafe(sessionsPath);
   if (raw.length === 0) return [];
 
@@ -91,7 +98,12 @@ function readJsonlIncremental(filePath, startOffset = 0) {
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.alloc(remaining);
-    const bytesRead = fs.readSync(fd, buf, 0, remaining, effectiveOffset);
+    let bytesRead = 0;
+    while (bytesRead < remaining) {
+      const n = fs.readSync(fd, buf, bytesRead, remaining - bytesRead, effectiveOffset + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
     if (bytesRead <= 0) return { rows: [], nextOffset: effectiveOffset, reset };
     const slice = buf.subarray(0, bytesRead);
     const lastNl = slice.lastIndexOf(0x0a);
@@ -135,8 +147,9 @@ function readJsonlIncremental(filePath, startOffset = 0) {
  * incrementally using cursor = { [cid]: { step, offset } }.
  */
 export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
-  const maxDeltaLines = policy.maxDeltaLines ?? 240;
-  const maxLineChars = policy.maxLineChars ?? 600;
+  const maxDeltaLines = policy.maxDeltaLines ?? DEFAULT_POLICY.maxDeltaLines;
+  const maxLineChars = policy.maxLineChars ?? DEFAULT_POLICY.maxLineChars;
+  const toolErrorMaxChars = Math.min(maxLineChars, policy.toolErrorMaxChars ?? DEFAULT_POLICY.toolErrorMaxChars);
   const nextCursor = { ...(cursor && typeof cursor === "object" ? cursor : {}) };
   const records = [];
   let sessionsScanned = 0;
@@ -166,7 +179,7 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
 
     for (let i = 0; i < rows.length; i += 1) {
       const ev = rows[i];
-      const stepIdx = Number.isInteger(ev.step_index) ? ev.step_index : baseStep + 1 + i;
+      const stepIdx = Number.isInteger(ev.step_index) ? ev.step_index : Math.max(maxStep + 1, baseStep + 1 + i);
       if (stepIdx <= baseStep) continue;
       if (stepIdx > maxStep) maxStep = stepIdx;
 
@@ -178,7 +191,7 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
         if (!body) continue;
         records.push({
           role: "user",
-          content: redactSecrets(truncateText(body, maxLineChars)),
+          content: truncateText(redactSecrets(body), maxLineChars),
           ts,
           citation,
         });
@@ -189,7 +202,7 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
         if (!body) continue;
         records.push({
           role: "assistant",
-          content: redactSecrets(truncateText(body, maxLineChars)),
+          content: truncateText(redactSecrets(body), maxLineChars),
           ts,
           citation,
         });
@@ -207,7 +220,7 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
         if (!errText) continue;
         records.push({
           role: "tool_error",
-          content: redactSecrets(truncateText(errText, Math.min(maxLineChars, 360))),
+          content: truncateText(redactSecrets(errText), toolErrorMaxChars),
           ts,
           citation,
         });

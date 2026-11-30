@@ -138,21 +138,36 @@ test("loadPolicy preserves default audit-only targets and honors multi-path AGY_
       PLUGIN_DATA: path.join(tmp, "pdata"),
     });
     assert.equal(overrideDir, path.join(tmp, "override-data", workspaceHash(tmp)));
+
+    // P1 split-brain fix: hook PLUGIN_DATA and agent shell ANTIGRAVITY_APP_DATA_DIR resolve identically
+    const appData = path.join(tmp, "antigravity-cli");
+    const expectedBase = path.join(path.resolve(appData), "plugin_data", "agy-dream");
+    assert.equal(
+      resolveWorkspaceDataDir(tmp, { PLUGIN_DATA: expectedBase }),
+      path.join(expectedBase, workspaceHash(tmp)),
+    );
+    assert.equal(
+      resolveWorkspaceDataDir(tmp, { ANTIGRAVITY_APP_DATA_DIR: appData }),
+      path.join(expectedBase, workspaceHash(tmp)),
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("redactSecrets scrubs tokens (including lowercase sk_live_), assignments, and high-entropy strings while keeping git SHAs", () => {
+test("redactSecrets scrubs tokens (including lowercase sk_live_), assignments, complete and unclosed PEM keys, and high-entropy strings while keeping git SHAs", () => {
   const fakeGh = `${"ghp"}_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234`; // leak-check-ignore
   const fakeStripe = `${"sk"}_live_abcdefghijklmnopqrstuvwxyz1234`; // leak-check-ignore
   const fakeHighEnt = "aB9kL2mN5pQ8rS1tU4vW7xY0zC3dE6fG"; // leak-check-ignore
+  const fakeUnclosedPem = `${"-----BEGIN"} RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA+fake/base64+body\nline2/no/end/footer`; // leak-check-ignore
   const gitSha = "e823c7fd8e1b95fea750e608a1749872cf0257e0";
-  const raw = `Authorization: Bearer ${fakeHighEnt}\ntoken=${fakeGh}\nkey=${fakeStripe}\ncommit ${gitSha}\n${fakeHighEnt}`;
+  const raw = `Authorization: Bearer ${fakeHighEnt}\ntoken=${fakeGh}\nkey=${fakeStripe}\ncommit ${gitSha}\n${fakeHighEnt}\n${fakeUnclosedPem}`;
   const clean = redactSecrets(raw);
   assert.ok(!clean.includes(fakeGh));
   assert.ok(!clean.includes(fakeStripe));
   assert.ok(!clean.includes(fakeHighEnt));
+  assert.ok(!clean.includes("MIIEpAIBAAKCAQEA"), "truncated/unclosed PEM body must be scrubbed");
+  assert.ok(clean.includes("[REDACTED_PRIVATE_KEY]"));
   assert.ok(clean.includes(gitSha), "40-char git hex SHA must be preserved");
 });
 

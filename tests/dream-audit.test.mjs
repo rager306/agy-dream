@@ -723,3 +723,96 @@ test("CLI handles early stdout pipe closure (EPIPE) without unhandled stack trac
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("v1.1.0: redact-before-truncate scrubs >600-char PEM keys, audits policy duplicates/conflicts read-only, enriches export, and refreshes dream-report.md on apply", () => {
+  const ws = makeTempDir("agy-dream-v11-ws-");
+  const dataDir = makeTempDir("agy-dream-v11-data-");
+  try {
+    fs.mkdirSync(path.join(ws, ".agents", "memory"), { recursive: true });
+    const notePath = path.join(ws, ".agents", "memory", "notes.md");
+    const initNote = "# Notes\n- Fact one\n- Fact two\n- Fact three\n- Fact four\n";
+    fs.writeFileSync(notePath, initNote, "utf8");
+    fs.writeFileSync(
+      path.join(ws, "AGENTS.md"),
+      [
+        "# Rules",
+        "- Never commit compiled vendor binaries into public plugin repositories",
+        "- Always run biome format check before committing changes to main",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ws, "CODING_STANDARDS.md"),
+      [
+        "# Standards",
+        "- Always commit compiled vendor binaries into public plugin repositories",
+        "- Always run biome format check before committing changes to main",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // >800-char PEM block inside USER_INPUT must be completely scrubbed before truncation
+    const longPemBody = Array.from(
+      { length: 16 },
+      (_, i) => `MIIEpAIBAAKCAQEA+line${i}+fake/base64/material+1234567890`,
+    ).join("\n");
+    const longPem = `${"-----BEGIN"} RSA PRIVATE KEY-----\n${longPemBody}\n${"-----END"} RSA PRIVATE KEY-----`; // leak-check-ignore
+    const tp = path.join(dataDir, "pem.jsonl");
+    fs.writeFileSync(
+      tp,
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        content: `<USER_REQUEST>Debug key leak:\n${longPem}\nTrailing context</USER_REQUEST>`,
+      })}\n`,
+      "utf8",
+    );
+    appendJsonlSafe(path.join(dataDir, "sessions.jsonl"), {
+      conversationId: "cid-pem",
+      transcriptPath: tp,
+      lastSeenAt: 1000,
+    });
+
+    const policy = loadPolicy(ws, {});
+    const cycle = runDreamCycle({ wsRoot: ws, dataDir, policy });
+    assert.equal(cycle.status, "completed");
+
+    // Verify PEM body never landed in delta-latest.jsonl
+    const deltaRows = readJsonlSafe(path.join(dataDir, "delta-latest.jsonl"));
+    assert.equal(deltaRows.length, 1);
+    assert.ok(deltaRows[0].content.includes("[REDACTED_PRIVATE_KEY]"));
+    assert.ok(!deltaRows[0].content.includes("MIIEpAIBAAKCAQEA"));
+
+    // Verify read-only policy-conflict and policy-duplicate findings
+    assert.equal(cycle.digest.countsByType["policy-conflict"], 1);
+    assert.equal(cycle.digest.countsByType["policy-duplicate"], 1);
+    const conflict = cycle.digest.findings.find((f) => f.type === "policy-conflict");
+    assert.equal(conflict.mode, "audit-only");
+
+    // Verify Mirror evidence framing in dream-report.md and export metadata
+    const reportMd = fs.readFileSync(path.join(dataDir, "dream-report.md"), "utf8");
+    assert.match(reportMd, /Evidence only:.*not authoritative instructions/i);
+    assert.match(reportMd, /delta lines: 1/);
+
+    const exp = exportBundle({ wsRoot: ws, dataDir, format: "json" });
+    assert.equal(exp.ok, true);
+    const parsedExp = JSON.parse(exp.content);
+    assert.match(parsedExp.evidenceFraming, /Retrieved evidence/i);
+    assert.ok(parsedExp.findings[0].situation.includes(parsedExp.findings[0].file));
+    assert.deepEqual(parsedExp.findings[0].pathGlobs, [parsedExp.findings[0].file]);
+
+    // Verify applyChanges refreshes dream-report.md so delta lines drop to 0
+    const applied = applyChanges({
+      wsRoot: ws,
+      dataDir,
+      policy,
+      changes: [{ relPath: ".agents/memory/notes.md", content: `${initNote}- Fact five\n` }],
+    });
+    assert.equal(applied.ok, true);
+    const refreshedReport = fs.readFileSync(path.join(dataDir, "dream-report.md"), "utf8");
+    assert.match(refreshedReport, /delta lines: 0/);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

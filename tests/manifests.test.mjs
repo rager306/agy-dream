@@ -213,7 +213,7 @@ test("handleSessionStart emits valid 1-line injectSteps once and becomes idempot
     assert.match(
       msg,
       new RegExp(
-        `^\\[Dream agy-dream@${manifestVer.replace(/\./g, "\\.")}\\] 1 drift finding \\(1 dead-path\\); 3 new sessions in delta\\. Run /dream`,
+        `^\\[Dream agy-dream@${manifestVer.replace(/\./g, "\\.")}\\] 1 drift finding \\(1 dead-path\\); 3 new sessions in delta \\(evidence only — verify against live files\\)\\. Run /dream`,
       ),
     );
     assert.equal(readJsonFileSafe(digestPath).surfaced, true);
