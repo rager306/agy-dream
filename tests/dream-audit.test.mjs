@@ -683,3 +683,37 @@ test("retention caps prune excess backups/runs and exportBundle emits jsonl, jso
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("CLI handles early stdout pipe closure (EPIPE) without unhandled stack trace", () => {
+  const ws = makeTempDir("agy-dream-epipe-ws-");
+  const dataDir = makeTempDir("agy-dream-epipe-data-");
+  try {
+    const deltaPath = path.join(dataDir, "delta-latest.jsonl");
+    const bigLine = "x".repeat(500);
+    const rows = Array.from({ length: 400 }, (_, i) =>
+      JSON.stringify({ role: "assistant", content: `${i}:${bigLine}`, ts: "", citation: `c:${i}` }),
+    );
+    fs.writeFileSync(deltaPath, `${rows.join("\n")}\n`, "utf8");
+
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      "const child = spawn(process.execPath, process.argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'] });",
+      "let stderr = '';",
+      "child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });",
+      "child.stdout.once('data', () => { child.stdout.destroy(); });",
+      "child.on('close', (code) => { process.stdout.write(JSON.stringify({ code, stderr })); });",
+    ].join(" ");
+    const res = spawnSync(
+      process.execPath,
+      ["-e", script, AUDIT_BIN, "export", "--format", "jsonl", "--workspace", ws, "--data-dir", dataDir],
+      { encoding: "utf8", timeout: 8000 },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.code, 0, parsed.stderr);
+    assert.equal(parsed.stderr, "");
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
