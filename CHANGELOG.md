@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.0.1] - 2026-11-30
+
+### Fixed
+- Handled `EPIPE` gracefully on `process.stdout` in `scripts/dream-audit.mjs` so piping CLI output (`export | head`, `status | jq`, etc.) exits cleanly with status `0` instead of emitting an unhandled `EPIPE` stack trace.
+
 ## [1.0.0] - 2026-11-30
 
 ### Added
