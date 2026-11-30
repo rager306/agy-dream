@@ -209,7 +209,13 @@ test("handleSessionStart emits valid 1-line injectSteps once and becomes idempot
     assert.equal(r1.action, "surfaced");
     assert.equal(r1.output.injectSteps.length, 1);
     const msg = r1.output.injectSteps[0].systemMessage.systemMessage;
-    assert.match(msg, /^\[Dream\] 1 drift finding \(1 dead-path\); 3 new sessions in delta\. Run \/dream/);
+    const manifestVer = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8")).version;
+    assert.match(
+      msg,
+      new RegExp(
+        `^\\[Dream agy-dream@${manifestVer.replace(/\./g, "\\.")}\\] 1 drift finding \\(1 dead-path\\); 3 new sessions in delta\\. Run /dream`,
+      ),
+    );
     assert.equal(readJsonFileSafe(digestPath).surfaced, true);
 
     const r2 = handleSessionStart({ workspacePaths: [ws] }, { dataDir });

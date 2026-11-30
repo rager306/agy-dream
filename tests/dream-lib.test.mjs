@@ -16,6 +16,7 @@ import {
   readJsonFileSafe,
   readJsonlSafe,
   readLastConsolidatedAt,
+  readPluginVersion,
   redactSecrets,
   resolveWorkspaceDataDir,
   resolveWorkspaceRoot,
@@ -197,6 +198,9 @@ test("atomic wx PID lock separates .consolidate-lock from .last-consolidated acr
     rollbackLock(lockPath);
     assert.equal(fs.existsSync(lockPath), false);
     assert.ok(Math.abs(readLastConsolidatedAt(tmp) - t1) < 1500);
+    const manifestVer = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).version;
+    assert.equal(readPluginVersion(import.meta.url), manifestVer);
+    assert.equal(readPluginVersion("not-a-file-url"), "unknown");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
