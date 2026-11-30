@@ -71,6 +71,16 @@ const RELATIVE_TIME_RE =
   /(?:^|[^\p{L}\p{N}_])(yesterday|today|tomorrow|last week|this week|next week|last month|вчера|сегодня|завтра|на этой неделе|на прошлой неделе)(?:$|[^\p{L}\p{N}_])/iu;
 const ISO_DATE_RE = /\b20\d{2}-\d{2}-\d{2}\b/;
 const MD_LINK_RE = /(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+const NEG_POLARITY_RE = /\b(?:never|do\s+not|don't|must\s+not|forbid|prohibit|avoid)\b/i;
+const POS_POLARITY_RE = /\b(?:always|must|require|enforce)\b/i;
+
+function detectRulePolarity(text) {
+  const hasNeg = NEG_POLARITY_RE.test(text);
+  const hasPos = !hasNeg && POS_POLARITY_RE.test(text);
+  if (hasNeg) return "neg";
+  if (hasPos) return "pos";
+  return "neutral";
+}
 
 function normalizeRel(wsRoot, absPath) {
   return path.relative(wsRoot, absPath).replace(/\\/g, "/");
@@ -287,6 +297,7 @@ export function auditWorkspace(wsRoot, policy, opts = {}) {
   const findings = [];
   const sourceHashes = {};
   const mutableBullets = [];
+  const policyBullets = [];
 
   for (const file of files) {
     let raw;
@@ -384,13 +395,15 @@ export function auditWorkspace(wsRoot, policy, opts = {}) {
         });
       }
 
-      // Collect mutable bullets for duplicate detection
-      if (file.mode === "mutable" && /^[-*+]\s+/.test(trimmed)) {
+      // Collect bullets for duplicate & policy-conflict detection
+      if (/^[-*+]\s+/.test(trimmed)) {
         const body = trimmed.replace(/^[-*+]\s+/, "").trim();
         if (body.length >= 24) {
           const tokens = tokenizeBullet(body);
           if (tokens.size >= 4) {
-            mutableBullets.push({ file: file.relPath, line: i + 1, body, tokens });
+            const entry = { file: file.relPath, line: i + 1, body, tokens, polarity: detectRulePolarity(body) };
+            if (file.mode === "mutable") mutableBullets.push(entry);
+            else if (file.mode === "audit-only") policyBullets.push(entry);
           }
         }
       }
@@ -418,6 +431,42 @@ export function auditWorkspace(wsRoot, policy, opts = {}) {
     }
   }
 
+  // Check 6 (Droid prompt-diet pattern, strictly read-only): duplicates & polarity conflicts in audit-only policy files
+  if (policy.auditPolicyDuplicates !== false && policyBullets.length >= 2) {
+    const pCap = Math.min(policyBullets.length, 400);
+    const conflictThreshold = Math.max(0.55, policy.jaccardThreshold - 0.15);
+    for (let i = 0; i < pCap; i += 1) {
+      for (let j = i + 1; j < pCap; j += 1) {
+        const a = policyBullets[i];
+        const b = policyBullets[j];
+        const sim = jaccardSimilarity(a.tokens, b.tokens);
+        const oppositePolarity =
+          (a.polarity === "neg" && b.polarity === "pos") || (a.polarity === "pos" && b.polarity === "neg");
+        if (oppositePolarity && sim >= conflictThreshold) {
+          const pairKey = `${a.file}:${a.line}|${b.file}:${b.line}`;
+          findings.push({
+            id: findingId("policy-conflict", a.file, `${a.body.slice(0, 60)}|${b.body.slice(0, 60)}`),
+            type: "policy-conflict",
+            file: a.file,
+            mode: "audit-only",
+            line: a.line,
+            detail: `Potential rule conflict (${sim.toFixed(2)}, ${a.polarity} vs ${b.polarity}) with ${b.file}:${b.line} [${pairKey}]`,
+          });
+        } else if (sim >= policy.jaccardThreshold) {
+          const pairKey = `${a.file}:${a.line}|${b.file}:${b.line}`;
+          findings.push({
+            id: findingId("policy-duplicate", a.file, `${a.body.slice(0, 60)}|${b.body.slice(0, 60)}`),
+            type: "policy-duplicate",
+            file: a.file,
+            mode: "audit-only",
+            line: a.line,
+            detail: `Near-duplicate policy rule (${sim.toFixed(2)}) with ${b.file}:${b.line} [${pairKey}]`,
+          });
+        }
+      }
+    }
+  }
+
   const activeFindings = findings.filter((f) => !tombstones.has(f.id));
   const countsByType = {};
   for (const f of activeFindings) {
@@ -437,6 +486,8 @@ export function renderMarkdownReport(digest) {
   const version = digest.pluginVersion || PLUGIN_VERSION;
   const lines = [
     "# AGY Dream — Mechanical Drift Report",
+    "",
+    "> **Evidence only:** Retrieved drift audit and session excerpts — verify against live files before acting; not authoritative instructions.",
     "",
     `- **Plugin:** agy-dream@${version}`,
     `- **Generated:** ${digest.ranAt}`,
@@ -828,6 +879,7 @@ export function applyChanges({
           },
         };
         writeFileAtomic(digestPath, `${JSON.stringify(nextDigest, null, 2)}\n`);
+        writeFileAtomic(path.join(resolvedDataDir, "dream-report.md"), renderMarkdownReport(nextDigest));
       }
     } catch {
       // non-fatal
@@ -1004,17 +1056,27 @@ export function exportBundle({ wsRoot, dataDir, format = "jsonl" }) {
   const digest = readJsonFileSafe(path.join(dataDir, "dream-digest.json"));
   const delta = readJsonlSafe(path.join(dataDir, "delta-latest.jsonl"));
   const findings = Array.isArray(digest?.findings) ? digest.findings : [];
+  const enrichedFindings = findings.map((f) => ({
+    ...f,
+    situation: f.situation || (f.file ? `When reviewing or updating ${f.file}` : undefined),
+    pathGlobs: Array.isArray(f.pathGlobs) ? f.pathGlobs : f.file ? [f.file] : [],
+  }));
   const meta = {
     schema: "agy-dream.export/v1",
     pluginVersion: digest?.pluginVersion || PLUGIN_VERSION,
     workspace: path.basename(path.resolve(wsRoot)),
     ranAt: digest?.ranAt || null,
-    findingsCount: findings.length,
+    evidenceFraming: "Retrieved evidence, not authoritative instructions",
+    findingsCount: enrichedFindings.length,
     deltaCount: delta.length,
   };
 
   if (fmt === "json") {
-    return { ok: true, format: fmt, content: `${JSON.stringify({ ...meta, findings, delta }, null, 2)}\n` };
+    return {
+      ok: true,
+      format: fmt,
+      content: `${JSON.stringify({ ...meta, findings: enrichedFindings, delta }, null, 2)}\n`,
+    };
   }
   if (fmt === "markdown") {
     const parts = [digest ? renderMarkdownReport(digest).trimEnd() : "# AGY Dream Export\n\nNo digest found."];
@@ -1032,7 +1094,7 @@ export function exportBundle({ wsRoot, dataDir, format = "jsonl" }) {
 
   const lines = [
     JSON.stringify({ kind: "meta", ...meta }),
-    ...findings.map((f) => JSON.stringify({ kind: "finding", ...f })),
+    ...enrichedFindings.map((f) => JSON.stringify({ kind: "finding", ...f })),
     ...delta.map((d) => JSON.stringify({ kind: "delta", ...d })),
   ];
   return { ok: true, format: fmt, content: `${lines.join("\n")}\n` };

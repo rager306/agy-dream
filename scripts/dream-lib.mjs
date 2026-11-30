@@ -6,35 +6,48 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PLUGIN_VERSION_CACHE = new Map();
+const PLUGIN_MANIFEST_CACHE = new Map();
 
 /**
- * Read the nearest `plugin.json` version upward from a script's `import.meta.url`
- * (cached per directory, never hardcoded). Falls back to `"unknown"`.
+ * Read the nearest `plugin.json` manifest upward from a script's `import.meta.url`
+ * (cached per directory, never hardcoded).
  */
-export function readPluginVersion(fromMetaUrl = import.meta.url) {
+export function readPluginManifest(fromMetaUrl = import.meta.url) {
   let startDir;
   try {
     startDir = path.dirname(fileURLToPath(fromMetaUrl));
   } catch {
-    return "unknown";
+    return { name: "agy-dream", version: "unknown" };
   }
-  if (PLUGIN_VERSION_CACHE.has(startDir)) return PLUGIN_VERSION_CACHE.get(startDir);
+  if (PLUGIN_MANIFEST_CACHE.has(startDir)) return PLUGIN_MANIFEST_CACHE.get(startDir);
 
   let dir = startDir;
-  let version = "unknown";
+  const info = { name: "agy-dream", version: "unknown" };
   for (let depth = 0; depth < 5; depth += 1) {
     const manifest = readJsonFileSafe(path.join(dir, "plugin.json"));
-    if (typeof manifest?.version === "string" && manifest.version.trim()) {
-      version = manifest.version.trim();
+    if (manifest && typeof manifest === "object") {
+      if (typeof manifest.name === "string" && manifest.name.trim()) {
+        info.name = manifest.name.trim();
+      }
+      if (typeof manifest.version === "string" && manifest.version.trim()) {
+        info.version = manifest.version.trim();
+      }
       break;
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  PLUGIN_VERSION_CACHE.set(startDir, version);
-  return version;
+  PLUGIN_MANIFEST_CACHE.set(startDir, info);
+  return info;
+}
+
+/**
+ * Read the nearest `plugin.json` version upward from a script's `import.meta.url`
+ * (cached per directory, never hardcoded). Falls back to `"unknown"`.
+ */
+export function readPluginVersion(fromMetaUrl = import.meta.url) {
+  return readPluginManifest(fromMetaUrl).version;
 }
 
 /**
@@ -52,7 +65,9 @@ export const DEFAULT_POLICY = Object.freeze({
   maxRunsRetained: 200,
   maxDeltaLines: 240,
   maxLineChars: 600,
+  toolErrorMaxChars: 360,
   jaccardThreshold: 0.75,
+  auditPolicyDuplicates: true,
   maxIndexLines: 200,
   maxIndexBytes: 25 * 1024,
   maxShrinkRatio: 0.5,
@@ -282,11 +297,46 @@ export function workspaceHash(wsRoot) {
   return sha256Text(norm).slice(0, 12);
 }
 
-export function resolveWorkspaceDataDir(wsRoot, env = process.env) {
+/**
+ * Resolve workspace-scoped writable data directory consistently across plugin hooks
+ * (where Antigravity sets `PLUGIN_DATA`) and agent shell CLI runs (where Antigravity
+ * sets `ANTIGRAVITY_APP_DATA_DIR` without `PLUGIN_DATA`):
+ *   1. Explicit `AGY_DREAM_DATA_DIR`
+ *   2. `PLUGIN_DATA`
+ *   3. `<ANTIGRAVITY_APP_DATA_DIR>/plugin_data/<plugin-name>`
+ *   4. Existing single-surface `<GEMINI_HOME>/antigravity-{cli,ide,app}/plugin_data/<plugin-name>`
+ *   5. Per-UID `os.tmpdir()` fallback
+ */
+export function resolveWorkspaceDataDir(wsRoot, env = process.env, opts = {}) {
   const override = (env.AGY_DREAM_DATA_DIR || "").trim();
   const pluginData = (env.PLUGIN_DATA || "").trim();
-  const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
-  const base = override || pluginData || path.join(os.tmpdir(), `agy-dream${uidSuffix}`);
+  const pluginName = readPluginManifest(opts.fromMetaUrl ?? import.meta.url).name;
+  const appDataDir = (env.ANTIGRAVITY_APP_DATA_DIR || "").trim();
+
+  let base = override || pluginData;
+  if (!base && appDataDir) {
+    base = path.join(path.resolve(appDataDir), "plugin_data", pluginName);
+  }
+  if (!base && (opts.homeDir || env.GEMINI_HOME || env.HOME || env.USERPROFILE)) {
+    const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+    const geminiRoot = (env.GEMINI_HOME || "").trim()
+      ? path.resolve(env.GEMINI_HOME.trim())
+      : path.join(home, ".gemini");
+    const existing = [];
+    for (const surfDir of ["antigravity-cli", "antigravity-ide", "antigravity"]) {
+      const cand = path.join(geminiRoot, surfDir, "plugin_data", pluginName);
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) existing.push(cand);
+      } catch {
+        // ignore unreadable probe
+      }
+    }
+    if (existing.length === 1) base = existing[0];
+  }
+  if (!base) {
+    const uidSuffix = typeof process.getuid === "function" ? `-${process.getuid()}` : "";
+    base = path.join(os.tmpdir(), `${pluginName}${uidSuffix}`);
+  }
   return path.join(base, workspaceHash(wsRoot));
 }
 
@@ -347,7 +397,14 @@ export function loadPolicy(wsRoot, env = process.env) {
     maxRunsRetained: Math.floor(parsePosNum(repoCfg?.maxRunsRetained, DEFAULT_POLICY.maxRunsRetained, { min: 10 })),
     maxDeltaLines: Math.floor(parsePosNum(repoCfg?.maxDeltaLines, DEFAULT_POLICY.maxDeltaLines, { min: 20 })),
     maxLineChars: Math.floor(parsePosNum(repoCfg?.maxLineChars, DEFAULT_POLICY.maxLineChars, { min: 80 })),
+    toolErrorMaxChars: Math.floor(
+      parsePosNum(repoCfg?.toolErrorMaxChars, DEFAULT_POLICY.toolErrorMaxChars, { min: 80 }),
+    ),
     jaccardThreshold: parsePosNum(repoCfg?.jaccardThreshold, DEFAULT_POLICY.jaccardThreshold, { min: 0.3, max: 1 }),
+    auditPolicyDuplicates:
+      typeof repoCfg?.auditPolicyDuplicates === "boolean"
+        ? repoCfg.auditPolicyDuplicates
+        : DEFAULT_POLICY.auditPolicyDuplicates,
     maxIndexLines: Math.floor(parsePosNum(repoCfg?.maxIndexLines, DEFAULT_POLICY.maxIndexLines, { min: 20 })),
     maxIndexBytes: Math.floor(parsePosNum(repoCfg?.maxIndexBytes, DEFAULT_POLICY.maxIndexBytes, { min: 1024 })),
     maxShrinkRatio: parsePosNum(repoCfg?.maxShrinkRatio, DEFAULT_POLICY.maxShrinkRatio, { min: 0.05, max: 0.95 }),
@@ -398,7 +455,7 @@ function shannonEntropy(str) {
 }
 
 const KNOWN_SECRET_PATTERNS = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
   /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/g,
   /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|sk_(?:live|test)_|pk_(?:live|test)_|rk_(?:live|test)_|AIza|xox[baprs]-|tvly-|jina_|keen_)[A-Za-z0-9_-]{12,}\b/g,
   /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?([^\s"',;]{8,})["']?/gi,

@@ -168,7 +168,7 @@ function formatSummaryLine(digest) {
     parts.push(`${newSessions} new session${newSessions === 1 ? "" : "s"} in delta`);
   }
   const version = digest?.pluginVersion || PLUGIN_VERSION;
-  return `[Dream agy-dream@${version}] ${parts.join("; ")}. Run /dream to review and consolidate project memory.`;
+  return `[Dream agy-dream@${version}] ${parts.join("; ")} (evidence only — verify against live files). Run /dream to review and consolidate project memory.`;
 }
 
 /**
