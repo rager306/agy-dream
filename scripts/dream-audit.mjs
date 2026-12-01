@@ -508,6 +508,22 @@ export function renderMarkdownReport(digest) {
       lines.push(`| \`${f.id}\` | ${f.type} | ${f.mode} | \`${f.file}:${f.line}\` | ${safeDetail} |`);
     }
   }
+  const negConstraints = Array.isArray(digest.delta?.negativeConstraints) ? digest.delta.negativeConstraints : [];
+  if (negConstraints.length > 0) {
+    lines.push(
+      "",
+      "## Candidate Negative Constraints (Invariant Bridge)",
+      "",
+      "Review recurring prohibitions below for promotion into `## Invariants` in `AGENTS.md` or `.agy-invariants.md` (preserved across compactions by `workflow-hygiene`):",
+      "",
+    );
+    for (const nc of negConstraints) {
+      const clean = String(nc.content || "")
+        .replace(/\n+/g, " ")
+        .trim();
+      lines.push(`- \`[${nc.citation || "?"}]\` ${clean}`);
+    }
+  }
   lines.push("");
   return lines.join("\n");
 }
@@ -611,6 +627,20 @@ export function runDreamCycle({
     const tombstoneHashes = tombstoneRows.map((r) => r.hash).filter(Boolean);
     const audit = auditWorkspace(wsRoot, resolvedPolicy, { tombstoneHashes });
 
+    const negConstraints = [];
+    const seenNeg = new Set();
+    let checkpointCount = 0;
+    for (const rec of mergedDelta) {
+      if (rec?.role === "checkpoint") checkpointCount += 1;
+      if (rec?.role === "negative_constraint" && typeof rec.content === "string") {
+        const key = rec.content.trim().toLowerCase();
+        if (key && !seenNeg.has(key) && negConstraints.length < 12) {
+          seenNeg.add(key);
+          negConstraints.push({ citation: rec.citation || "?", content: rec.content.trim() });
+        }
+      }
+    }
+
     const ranAt = new Date(nowMs).toISOString();
     const digest = {
       schemaVersion: 1,
@@ -628,6 +658,8 @@ export function runDreamCycle({
         sessionsWithNewSteps: cumulativeSessionsWithSignal,
         recordCount: mergedDelta.length,
         newlyExtracted: delta.records.length,
+        checkpointCount,
+        negativeConstraints: negConstraints,
       },
       paths: {
         reportPath,
@@ -876,6 +908,8 @@ export function applyChanges({
             sessionsWithNewSteps: 0,
             recordCount: 0,
             newlyExtracted: 0,
+            checkpointCount: 0,
+            negativeConstraints: [],
           },
         };
         writeFileAtomic(digestPath, `${JSON.stringify(nextDigest, null, 2)}\n`);

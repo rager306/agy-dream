@@ -66,6 +66,11 @@ export const DEFAULT_POLICY = Object.freeze({
   maxDeltaLines: 240,
   maxLineChars: 600,
   toolErrorMaxChars: 360,
+  extractCheckpoints: true,
+  extractNegativeConstraints: true,
+  recallOnSessionStart: true,
+  recallMaxItems: 3,
+  recallMaxBytes: 600,
   jaccardThreshold: 0.75,
   auditPolicyDuplicates: true,
   maxIndexLines: 200,
@@ -152,6 +157,49 @@ export function readJsonlSafe(filePath) {
 export function isSubagentPayload(payload) {
   if (payload?.isSubagent === true) return true;
   return typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim().length > 0;
+}
+
+/**
+ * Resolve the canonical root session ID across parent, subagent, and /swarm payloads.
+ */
+export function resolveSharedSessionId(payload) {
+  for (const key of [
+    "rootConversationId",
+    "root_conversation_id",
+    "parentConversationId",
+    "parent_conversation_id",
+    "conversationId",
+    "conversation_id",
+  ]) {
+    const val = payload?.[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+/**
+ * Fast 512-byte magic/null-byte sniffer to skip binary files safely.
+ */
+export function isLikelyBinaryFile(filePath) {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(512);
+      const n = fs.readSync(fd, buf, 0, 512, 0);
+      if (n <= 0) return false;
+      if (n >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) return false;
+      if (n >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return false;
+      if (n >= 4 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return true;
+      for (let i = 0; i < n; i += 1) {
+        if (buf[i] === 0) return true;
+      }
+      return false;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
 }
 
 const MAX_FIRST_LINE_BYTES = 256 * 1024;
@@ -400,6 +448,22 @@ export function loadPolicy(wsRoot, env = process.env) {
     toolErrorMaxChars: Math.floor(
       parsePosNum(repoCfg?.toolErrorMaxChars, DEFAULT_POLICY.toolErrorMaxChars, { min: 80 }),
     ),
+    extractCheckpoints:
+      typeof repoCfg?.extractCheckpoints === "boolean" ? repoCfg.extractCheckpoints : DEFAULT_POLICY.extractCheckpoints,
+    extractNegativeConstraints:
+      typeof repoCfg?.extractNegativeConstraints === "boolean"
+        ? repoCfg.extractNegativeConstraints
+        : DEFAULT_POLICY.extractNegativeConstraints,
+    recallOnSessionStart:
+      typeof repoCfg?.recallOnSessionStart === "boolean"
+        ? repoCfg.recallOnSessionStart
+        : DEFAULT_POLICY.recallOnSessionStart,
+    recallMaxItems: Math.floor(
+      parsePosNum(repoCfg?.recallMaxItems, DEFAULT_POLICY.recallMaxItems, { min: 1, max: 10 }),
+    ),
+    recallMaxBytes: Math.floor(
+      parsePosNum(repoCfg?.recallMaxBytes, DEFAULT_POLICY.recallMaxBytes, { min: 120, max: 2048 }),
+    ),
     jaccardThreshold: parsePosNum(repoCfg?.jaccardThreshold, DEFAULT_POLICY.jaccardThreshold, { min: 0.3, max: 1 }),
     auditPolicyDuplicates:
       typeof repoCfg?.auditPolicyDuplicates === "boolean"
@@ -412,6 +476,7 @@ export function loadPolicy(wsRoot, env = process.env) {
   };
 
   policy.auto = parseBoolEnv(env.AGY_DREAM_AUTO, policy.auto);
+  policy.recallOnSessionStart = parseBoolEnv(env.AGY_DREAM_RECALL, policy.recallOnSessionStart);
   policy.minHours = parsePosNum(env.AGY_DREAM_MIN_HOURS, policy.minHours, { min: 0.01 });
   policy.minSessions = Math.floor(parsePosNum(env.AGY_DREAM_MIN_SESSIONS, policy.minSessions, { min: 1 }));
 

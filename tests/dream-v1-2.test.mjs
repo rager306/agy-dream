@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { renderMarkdownReport, runDreamCycle } from "../scripts/dream-audit.mjs";
+import { extractSessionDelta } from "../scripts/dream-extract.mjs";
+import { collectSessionRecall, globMatchesPath, handleSessionStart } from "../scripts/dream-hook.mjs";
+import { isLikelyBinaryFile, loadPolicy, resolveSharedSessionId } from "../scripts/dream-lib.mjs";
+
+test("globMatchesPath handles **, **/, *, and ? without corrupting regex semantics", () => {
+  assert.equal(globMatchesPath("src/**/*.ts", "src/a/b/c.ts"), true);
+  assert.equal(globMatchesPath("src/**/*.ts", "src/c.ts"), true);
+  assert.equal(globMatchesPath("**/hooks.json", "hooks.json"), true);
+  assert.equal(globMatchesPath("**/hooks.json", "a/b/hooks.json"), true);
+  assert.equal(globMatchesPath("scripts/?.mjs", "scripts/a.mjs"), true);
+  assert.equal(globMatchesPath("scripts/?.mjs", "scripts/ab.mjs"), false);
+  assert.equal(globMatchesPath("src/*.ts", "src/a/b.ts"), false);
+});
+
+test("resolveSharedSessionId and isLikelyBinaryFile behave deterministically", () => {
+  assert.equal(resolveSharedSessionId({ rootConversationId: "root-a", conversationId: "sub-a" }), "root-a");
+  assert.equal(resolveSharedSessionId({ parentConversationId: "par-a", conversationId: "sub-a" }), "par-a");
+  assert.equal(resolveSharedSessionId({ conversationId: "c-1" }), "c-1");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dream-bin-"));
+  try {
+    const txtPath = path.join(tmp, "note.md");
+    fs.writeFileSync(txtPath, "# Hello UTF-8\n", "utf8");
+    assert.equal(isLikelyBinaryFile(txtPath), false);
+
+    const pdfPath = path.join(tmp, "doc.pdf");
+    fs.writeFileSync(pdfPath, Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]));
+    assert.equal(isLikelyBinaryFile(pdfPath), true);
+
+    const binPath = path.join(tmp, "blob.bin");
+    fs.writeFileSync(binPath, Buffer.from([0x41, 0x00, 0x42, 0x43]));
+    assert.equal(isLikelyBinaryFile(binPath), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("extractSessionDelta captures CHECKPOINT summaries and negative_constraint candidates with redaction", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dream-ext-"));
+  try {
+    const ws = path.join(tmp, "ws");
+    const dataDir = path.join(tmp, "data");
+    fs.mkdirSync(ws, { recursive: true });
+    const tpath = path.join(tmp, "t.jsonl");
+    const fakeSecret = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+    const rows = [
+      {
+        type: "USER_INPUT",
+        step_index: 1,
+        content: `<USER_REQUEST>Never return empty {} from PreToolUse hooks and never leak ${fakeSecret}</USER_REQUEST>`,
+      },
+      {
+        type: "CHECKPOINT",
+        step_index: 2,
+        content: "Compacted: decided to keep zero-MCP architecture and Node >= 20 compatibility.",
+      },
+    ];
+    fs.writeFileSync(tpath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+    const delta = extractSessionDelta([{ conversationId: "c-v12", transcriptPath: tpath }], {}, {});
+    const roles = delta.records.map((r) => r.role);
+    assert.ok(roles.includes("user"));
+    assert.ok(roles.includes("negative_constraint"));
+    assert.ok(roles.includes("checkpoint"));
+
+    const negRec = delta.records.find((r) => r.role === "negative_constraint");
+    assert.equal(negRec.content.includes(fakeSecret), false);
+    assert.match(negRec.content, /\[REDACTED_KEY\]/);
+
+    // Verify end-to-end dream cycle surfaces Candidate Negative Constraints in dream-report.md
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, "sessions.jsonl"),
+      `${JSON.stringify({ conversationId: "c-v12", transcriptPath: tpath, lastSeenAt: Date.now() })}\n`,
+    );
+    const res = runDreamCycle({ wsRoot: ws, dataDir, skipLock: true });
+    assert.equal(res.status, "completed");
+    assert.equal(res.digest.delta.checkpointCount, 1);
+    assert.equal(res.digest.delta.negativeConstraints.length, 1);
+
+    const report = renderMarkdownReport(res.digest);
+    assert.match(report, /## Candidate Negative Constraints \(Invariant Bridge\)/);
+    assert.match(report, /Never return empty \{\} from PreToolUse hooks/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontmatter within byte cap", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dream-recall-"));
+  try {
+    const ws = path.join(tmp, "repo");
+    const dataDir = path.join(tmp, "data");
+    fs.mkdirSync(path.join(ws, "docs", "solutions", "hooks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, "docs", "solutions", "hooks", "pretooluse-deny.md"),
+      [
+        "---",
+        'title: "PreToolUse empty object causes deny"',
+        "module: hooks",
+        "pathGlobs:",
+        '  - "scripts/*hook*.mjs"',
+        '  - "hooks.json"',
+        "---",
+        "# Lesson",
+        "Always emit explicit decision.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const policy = loadPolicy(ws, {});
+    const recall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/guard-hook.mjs"] });
+    assert.match(recall, /Dream Recall agy-dream@/);
+    assert.match(recall, /evidence only, verify against live files/);
+    assert.match(recall, /PreToolUse empty object causes deny/);
+    assert.ok(Buffer.byteLength(recall, "utf8") <= policy.recallMaxBytes);
+
+    // Disabled via AGY_DREAM_RECALL=0
+    const offPolicy = loadPolicy(ws, { AGY_DREAM_RECALL: "0" });
+    assert.equal(collectSessionRecall(ws, offPolicy, { dirtyPaths: ["scripts/guard-hook.mjs"] }), "");
+
+    // Surface via handleSessionStart even with no unread digest
+    const res = handleSessionStart({ workspacePaths: [ws] }, { dataDir, dirtyPaths: ["hooks.json"] });
+    assert.equal(res.action, "recalled");
+    assert.equal(res.output.injectSteps.length, 1);
+    assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /PreToolUse empty object causes deny/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

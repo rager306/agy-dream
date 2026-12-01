@@ -18,6 +18,8 @@ const STEP_META_PREFIX_RE = /^(?:(?:Created|Completed)\s+At:\s*[^\r\n]*\r?\n)+/i
 const READ_FILE_OUTPUT_RE = /^Showing lines \d+-\d+ of \d+/m;
 const REAL_CMD_ERROR_RE =
   /(?:(?:^|\n)Command exited with code [1-9]\d*\b|Encountered error in (?:step|tool) execution|rejected by transport)/;
+const NEGATIVE_CONSTRAINT_RE =
+  /(?:\b(?:never|do\s+not|don't|must\s+not|forbidden|prohibit(?:ed)?)\b|(?:^|[^\p{L}])(?:никогда|не\s+делай|не\s+добавляй|не\s+используй|не\s+трогай|запрещено)(?:$|[^\p{L}]))/iu;
 
 function stripStepMetaPrefix(text) {
   return String(text ?? "")
@@ -189,9 +191,29 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
       if (ev.type === "USER_INPUT") {
         const body = extractUserContent(ev.content);
         if (!body) continue;
+        const safeBody = truncateText(redactSecrets(body), maxLineChars);
         records.push({
           role: "user",
-          content: truncateText(redactSecrets(body), maxLineChars),
+          content: safeBody,
+          ts,
+          citation,
+        });
+        addedForSession += 1;
+        if (policy.extractNegativeConstraints !== false && body.length >= 16 && NEGATIVE_CONSTRAINT_RE.test(body)) {
+          records.push({
+            role: "negative_constraint",
+            content: safeBody,
+            ts,
+            citation,
+          });
+        }
+      } else if (ev.type === "CHECKPOINT" && policy.extractCheckpoints !== false) {
+        const rawCkpt = typeof ev.content === "string" ? ev.content : typeof ev.summary === "string" ? ev.summary : "";
+        const body = rawCkpt.trim();
+        if (!body) continue;
+        records.push({
+          role: "checkpoint",
+          content: truncateText(redactSecrets(body), toolErrorMaxChars),
           ts,
           citation,
         });
