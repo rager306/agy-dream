@@ -38,7 +38,45 @@ test("plugin.json adheres to schema v1, 1x quota invariant (no agents/), and cle
   );
 });
 
-test("skills/dream/SKILL.md has valid CRLF-safe frontmatter, IDE fallback, and <= 24 KB size", () => {
+function assertStrictYamlFrontmatter(frontmatter, label) {
+  const lines = frontmatter.split(/\r?\n/);
+  let blockIndent = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    if (blockIndent >= 0) {
+      if (indent > blockIndent) continue;
+      blockIndent = -1;
+    }
+    const kv = /^([ \t]*)([A-Za-z0-9_-]+):(?:[ \t]+(.*)|[ \t]*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[2];
+    const rawVal = (kv[3] ?? "").trim();
+    if (!rawVal) continue;
+    if (/^[>|][+-]?\d*$/.test(rawVal) || /^[>|]\d+[+-]?$/.test(rawVal)) {
+      blockIndent = kv[1].length;
+      continue;
+    }
+    const isQuoted =
+      (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) ||
+      (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2);
+    if (isQuoted) continue;
+    assert.equal(
+      /:(?:\s|$)/.test(rawVal),
+      false,
+      `${label} frontmatter field "${key}" contains unquoted ":" followed by space/EOL (breaks strict YAML parsers such as agy 1.3.5); quote it or use ">-"`,
+    );
+    assert.equal(
+      /\s#/.test(rawVal),
+      false,
+      `${label} frontmatter field "${key}" contains unquoted " #" (treated as YAML comment); quote it or use ">-"`,
+    );
+  }
+}
+
+test("skills/dream/SKILL.md has valid strict-YAML CRLF-safe frontmatter, IDE fallback, and <= 24 KB size", () => {
   const skillPath = path.join(ROOT, "skills", "dream", "SKILL.md");
   const raw = fs.readFileSync(skillPath, "utf8");
   assert.ok(Buffer.byteLength(raw, "utf8") <= 24 * 1024);
@@ -46,6 +84,11 @@ test("skills/dream/SKILL.md has valid CRLF-safe frontmatter, IDE fallback, and <
   assert.equal(lines[0].trim(), "---");
   const endIdx = lines.slice(1).findIndex((l) => l.trim() === "---");
   assert.ok(endIdx > 0, "closing frontmatter delimiter present");
+  assertStrictYamlFrontmatter(lines.slice(1, endIdx + 1).join("\n"), "skills/dream/SKILL.md");
+  assert.throws(
+    () => assertStrictYamlFrontmatter("name: demo\ndescription: A (CLI, WSL): breaks YAML", "fixture"),
+    /unquoted ":"/,
+  );
   assert.match(raw, /^name:\s*dream\s*$/m);
   assert.match(raw, /^compatibility:\s*.+/m);
   assert.match(raw, /standalone.*IDE|inline fallback/i, "must document IDE fallback for invoke_subagent");

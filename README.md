@@ -73,5 +73,7 @@ node scripts/dream-audit.mjs tombstone --text "- Deprecated bullet" --reason "fo
 ```bash
 biome ci --error-on-warnings .
 node --test tests/*.test.mjs
-agy plugin validate --strict .
+agy plugin validate .
+# On agy >= 1.5, you can also fail on warnings with:
+# agy plugin validate . --strict
 ```
