@@ -49,6 +49,11 @@ test("extractSessionDelta captures CHECKPOINT summaries and negative_constraint 
     fs.mkdirSync(ws, { recursive: true });
     const tpath = path.join(tmp, "t.jsonl");
     const fakeSecret = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+    const longBoilerplate =
+      "# Resuming from a compaction\n\n" +
+      "You are continuing work on the task described above. ".repeat(10) +
+      "\n\n# Parent Agent Messages\nSummary boilerplate text.\n\n" +
+      "## Key Decisions\nKept zero-MCP architecture and Node >= 20 compatibility.";
     const rows = [
       {
         type: "USER_INPUT",
@@ -58,16 +63,23 @@ test("extractSessionDelta captures CHECKPOINT summaries and negative_constraint 
       {
         type: "CHECKPOINT",
         step_index: 2,
-        content: "Compacted: decided to keep zero-MCP architecture and Node >= 20 compatibility.",
+        content: longBoilerplate,
       },
     ];
     fs.writeFileSync(tpath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
 
     const delta = extractSessionDelta([{ conversationId: "c-v12", transcriptPath: tpath }], {}, {});
+    assert.equal(
+      delta.records.length,
+      2,
+      "Must emit 1 typed record per step without duplicating user + negative_constraint",
+    );
     const roles = delta.records.map((r) => r.role);
-    assert.ok(roles.includes("user"));
-    assert.ok(roles.includes("negative_constraint"));
-    assert.ok(roles.includes("checkpoint"));
+    assert.deepEqual(roles, ["negative_constraint", "checkpoint"]);
+
+    const ckptRec = delta.records.find((r) => r.role === "checkpoint");
+    assert.match(ckptRec.content, /Kept zero-MCP architecture/, "Must strip compaction boilerplate before truncating");
+    assert.equal(ckptRec.content.includes("Resuming from a compaction"), false);
 
     const negRec = delta.records.find((r) => r.role === "negative_constraint");
     assert.equal(negRec.content.includes(fakeSecret), false);

@@ -21,6 +21,21 @@ const REAL_CMD_ERROR_RE =
 const NEGATIVE_CONSTRAINT_RE =
   /(?:\b(?:never|do\s+not|don't|must\s+not|forbidden|prohibit(?:ed)?)\b|(?:^|[^\p{L}])(?:никогда|не\s+делай|не\s+добавляй|не\s+используй|не\s+трогай|запрещено)(?:$|[^\p{L}]))/iu;
 
+const CHECKPOINT_BOILERPLATE_RE =
+  /^#\s*Resuming from a compaction[\s\S]*?(?=\n#{1,3}\s+(?!Resuming from a compaction|Parent Agent Messages)|$)/i;
+const CHECKPOINT_FALLBACK_HEADER_RE = /^#\s*Resuming from a compaction[^\n]*\n+(?:You are continuing work[^\n]*\n+)*/i;
+
+function stripCheckpointPreamble(raw) {
+  const text = String(raw ?? "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!text) return "";
+  if (!/^#\s*Resuming from a compaction/i.test(text)) return text;
+  const stripped = text.replace(CHECKPOINT_BOILERPLATE_RE, "").trim();
+  if (stripped) return stripped;
+  return text.replace(CHECKPOINT_FALLBACK_HEADER_RE, "").trim();
+}
+
 function stripStepMetaPrefix(text) {
   return String(text ?? "")
     .replace(STEP_META_PREFIX_RE, "")
@@ -152,6 +167,7 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
   const maxDeltaLines = policy.maxDeltaLines ?? DEFAULT_POLICY.maxDeltaLines;
   const maxLineChars = policy.maxLineChars ?? DEFAULT_POLICY.maxLineChars;
   const toolErrorMaxChars = Math.min(maxLineChars, policy.toolErrorMaxChars ?? DEFAULT_POLICY.toolErrorMaxChars);
+  const checkpointMaxChars = policy.checkpointMaxChars ?? DEFAULT_POLICY.checkpointMaxChars;
   const nextCursor = { ...(cursor && typeof cursor === "object" ? cursor : {}) };
   const records = [];
   let sessionsScanned = 0;
@@ -192,28 +208,22 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
         const body = extractUserContent(ev.content);
         if (!body) continue;
         const safeBody = truncateText(redactSecrets(body), maxLineChars);
+        const isNeg =
+          policy.extractNegativeConstraints !== false && body.length >= 16 && NEGATIVE_CONSTRAINT_RE.test(body);
         records.push({
-          role: "user",
+          role: isNeg ? "negative_constraint" : "user",
           content: safeBody,
           ts,
           citation,
         });
         addedForSession += 1;
-        if (policy.extractNegativeConstraints !== false && body.length >= 16 && NEGATIVE_CONSTRAINT_RE.test(body)) {
-          records.push({
-            role: "negative_constraint",
-            content: safeBody,
-            ts,
-            citation,
-          });
-        }
       } else if (ev.type === "CHECKPOINT" && policy.extractCheckpoints !== false) {
         const rawCkpt = typeof ev.content === "string" ? ev.content : typeof ev.summary === "string" ? ev.summary : "";
-        const body = rawCkpt.trim();
+        const body = stripCheckpointPreamble(rawCkpt);
         if (!body) continue;
         records.push({
           role: "checkpoint",
-          content: truncateText(redactSecrets(body), toolErrorMaxChars),
+          content: truncateText(redactSecrets(body), checkpointMaxChars),
           ts,
           citation,
         });

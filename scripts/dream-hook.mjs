@@ -334,12 +334,14 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
         matchedBy = dp;
         break;
       }
-      if (meta.module) {
-        const segs = dp.toLowerCase().split(/[\\/._-]+/);
-        if (segs.includes(meta.module.toLowerCase())) {
-          matchedBy = dp;
-          break;
-        }
+      const segs = dp.toLowerCase().split(/[\\/._-]+/);
+      if (meta.module && segs.includes(meta.module.toLowerCase())) {
+        matchedBy = dp;
+        break;
+      }
+      if (meta.tags.some((t) => t.length >= 3 && segs.includes(t.toLowerCase()))) {
+        matchedBy = dp;
+        break;
       }
     }
     if (!matchedBy) continue;

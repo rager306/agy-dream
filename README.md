@@ -28,10 +28,11 @@ agy plugin install https://github.com/rager306/agy-dream
 1. **Tier 1 — Mechanical Drift Audit & Redacted Delta (`$0`, Node ESM):**
    - `Stop` hook appends `{ conversationId, transcriptPath, lastSeenAt }` to workspace-scoped `sessions.jsonl` (lock-free `O_APPEND`, `<3 ms`), skipping subagents, unsafe OS/home roots, and Windows WSL UNC paths.
    - Cheapest-first gate funnel (`>= 24h` via `.last-consolidated` mtime -> `10 min` scan throttle -> `>= 5` new workspace sessions -> separate `.consolidate-lock` PID+`mtime` lock with 1h stale guard and failure rollback) spawns a **detached** worker (`dream-audit.mjs --worker`) so `Stop` never blocks.
-   - Extracts incremental high-signal turns from Antigravity `transcript.jsonl` (redacting secrets before storage) into standard `delta-latest.jsonl` (`{ role, content, ts, citation: "<cid>:<step>" }`).
-   - Runs 5 deterministic live-repo checks: dead local links (ignoring inline code and non-file URI schemes), unanchored relative dates, normalized Jaccard duplicates, `MEMORY.md` size cap (`<= 200 lines / 25 KB`), and `docs/solutions/*.md` frontmatter hygiene (exempting `README.md`/`MEMORY.md` indexes).
+   - Extracts incremental high-signal turns from Antigravity `transcript.jsonl` (redacting secrets before truncation, stripping compaction preamble boilerplate, and classifying recurring user prohibitions as `negative_constraint` plus compaction `checkpoint` summaries) into standard `delta-latest.jsonl` (`{ role, content, ts, citation: "<cid>:<step>" }`).
+   - Runs 6 deterministic live-repo checks (7 finding types): dead local links (ignoring inline code and non-file URI schemes), unanchored relative dates, normalized Jaccard duplicates, read-only policy duplicates & polarity conflicts (`policy-duplicate`, `policy-conflict`), `MEMORY.md` size cap (`<= 200 lines / 25 KB`), and `docs/solutions/*.md` frontmatter hygiene (exempting `README.md`/`MEMORY.md` indexes).
 2. **Tier 2 — On-Demand `/dream` Semantic Consolidation (`1x` AGY quota):**
-   - `SessionStart` reads only `dream-digest.json` (`<2 ms`) and surfaces a single concise `injectSteps` hint once when actionable findings exist.
+   - `SessionStart` surfaces a concise `injectSteps` hint once per unread actionable digest and optionally appends bounded (`<= 600 B`, `<= 3` items) zero-MCP path-matched recall pointers from `docs/solutions/*.md` (`pathGlobs`, `module`, `tags`) matching dirty git files.
+   - `dream-report.md` surfaces `Candidate Negative Constraints (Invariant Bridge)` for manual promotion into `## Invariants` in `AGENTS.md` or `.agy-invariants.md` (automatically preserved across compactions by `agy-workflow-hygiene`).
    - Invoking `/dream` runs the 4-phase consolidation (`Orient -> Gather -> Consolidate -> Prune & Stage`) in a fresh built-in `research`/`self` subagent (or inline in standalone IDE) over the compact digest and delta.
    - `dream-audit.mjs apply` enforces authority separation (`AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md` are `audit-only`), canonical realpath & symlink rejection, SHA-256 optimistic concurrency, bounded shrink (`<= 50%`), tombstone non-resurrection, bounded backups (`maxBackupsRetained: 20`) under `PLUGIN_DATA`, and 1-command `restore`.
 
@@ -46,12 +47,13 @@ agy plugin install https://github.com/rager306/agy-dream
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AGY_DREAM_AUTO` | `1` | Set to `0` / `false` / `off` to disable detached `Stop` auto-audit |
+| `AGY_DREAM_RECALL` | `1` | Set to `0` / `false` / `off` to disable zero-MCP path-matched `SessionStart` recall |
 | `AGY_DREAM_MIN_HOURS` | `24` | Minimum hours between automatic background audits |
 | `AGY_DREAM_MIN_SESSIONS` | `5` | Minimum distinct new workspace sessions required to trigger |
 | `AGY_DREAM_MEMORY` | `MEMORY.md`, `.agents/memory`, `docs/solutions` | Custom mutable target path(s), separated by OS path delimiter |
-| `AGY_DREAM_DATA_DIR` | `PLUGIN_DATA` or `os.tmpdir()` | Override writable workspace state directory |
+| `AGY_DREAM_DATA_DIR` | `PLUGIN_DATA` or derived app data dir | Override writable workspace state directory |
 
-Additional retention and audit thresholds (`maxBackupsRetained`, `maxRunsRetained`, `maxSessionsRetained`, `maxDeltaLines`, `jaccardThreshold`, `maxIndexLines`, `maxIndexBytes`, `maxShrinkRatio`, `targets`) are configurable in `.agents/dream.json`.
+Additional retention and audit thresholds (`maxBackupsRetained`, `maxRunsRetained`, `maxSessionsRetained`, `maxDeltaLines`, `checkpointMaxChars`, `toolErrorMaxChars`, `extractCheckpoints`, `extractNegativeConstraints`, `recallOnSessionStart`, `recallMaxItems`, `recallMaxBytes`, `auditPolicyDuplicates`, `jaccardThreshold`, `maxIndexLines`, `maxIndexBytes`, `maxShrinkRatio`, `targets`) are configurable in `.agents/dream.json`.
 
 ## CLI Commands
 

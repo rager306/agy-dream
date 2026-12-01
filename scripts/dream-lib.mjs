@@ -66,6 +66,7 @@ export const DEFAULT_POLICY = Object.freeze({
   maxDeltaLines: 240,
   maxLineChars: 600,
   toolErrorMaxChars: 360,
+  checkpointMaxChars: 600,
   extractCheckpoints: true,
   extractNegativeConstraints: true,
   recallOnSessionStart: true,
@@ -447,6 +448,9 @@ export function loadPolicy(wsRoot, env = process.env) {
     maxLineChars: Math.floor(parsePosNum(repoCfg?.maxLineChars, DEFAULT_POLICY.maxLineChars, { min: 80 })),
     toolErrorMaxChars: Math.floor(
       parsePosNum(repoCfg?.toolErrorMaxChars, DEFAULT_POLICY.toolErrorMaxChars, { min: 80 }),
+    ),
+    checkpointMaxChars: Math.floor(
+      parsePosNum(repoCfg?.checkpointMaxChars, DEFAULT_POLICY.checkpointMaxChars, { min: 120 }),
     ),
     extractCheckpoints:
       typeof repoCfg?.extractCheckpoints === "boolean" ? repoCfg.extractCheckpoints : DEFAULT_POLICY.extractCheckpoints,

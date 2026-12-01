@@ -2,6 +2,30 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.2.1] - 2026-12-01
+
+### Fixed
+- Stripped Antigravity's static `# Resuming from a compaction` preamble before truncating `CHECKPOINT` records in `scripts/dream-extract.mjs`, added configurable `checkpointMaxChars` (`600`), and emitted a single typed `negative_constraint` record per matching user turn without duplicating the `user` row.
+- Wired parsed frontmatter `tags` matching into `collectSessionRecall` in `scripts/dream-hook.mjs`.
+- Updated `README.md`, `skills/dream/SKILL.md`, and `CHANGELOG.md` to document v1.1.0–v1.2.1 capabilities.
+
+## [1.2.0] - 2026-12-01
+
+### Added
+- Extracted compaction `checkpoint` summaries and recurring `negative_constraint` prohibitions in `scripts/dream-extract.mjs`, surfacing a `Candidate Negative Constraints (Invariant Bridge)` section in `dream-report.md` (cleared after `applyChanges`).
+- Added zero-MCP path-matched `SessionStart` recall in `scripts/dream-hook.mjs` matching dirty git files (including renames) against `docs/solutions/*.md` frontmatter (`pathGlobs`, `module`, `tags`) within a bounded byte/time budget and Mirror evidence framing (`AGY_DREAM_RECALL=0` to disable).
+- Added `resolveSharedSessionId` and 512-byte `isLikelyBinaryFile` helpers in `scripts/dream-lib.mjs`.
+
+## [1.1.0] - 2026-12-01
+
+### Added
+- Read-only `policy-duplicate` and `policy-conflict` auditing on `audit-only` policy files, Mirror evidence framing, and `situation` / `pathGlobs` enrichment on `agy-dream.export/v1`.
+
+### Fixed
+- Scrubbed secrets before truncation (`truncateText(redactSecrets(...))`) and handled unclosed/truncated PEM blocks.
+- Unified `resolveWorkspaceDataDir` across `PLUGIN_DATA` and `ANTIGRAVITY_APP_DATA_DIR/plugin_data/agy-dream`.
+- Re-rendered `dream-report.md` after `applyChanges`.
+
 ## [1.0.2] - 2026-11-30
 
 ### Added
