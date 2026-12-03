@@ -296,27 +296,86 @@ function getDirtyPaths(wsRoot, timeoutMs) {
   }
 }
 
+const ADR_STOP_TOKENS = new Set([
+  "about",
+  "after",
+  "also",
+  "and",
+  "before",
+  "between",
+  "config",
+  "core",
+  "data",
+  "default",
+  "docs",
+  "file",
+  "files",
+  "from",
+  "into",
+  "json",
+  "main",
+  "more",
+  "only",
+  "over",
+  "plugin",
+  "plugins",
+  "script",
+  "scripts",
+  "test",
+  "tests",
+  "that",
+  "this",
+  "using",
+  "with",
+  "yaml",
+]);
+
+function parseNoteMeta(raw, filePath, isAdr = false) {
+  const fm = parseSolutionMeta(raw);
+  if (fm?.title) return fm;
+  if (!isAdr) return null;
+  const heading = /^#\s+(.+)$/m.exec(raw)?.[1]?.trim() || path.basename(filePath, ".md");
+  if (fm && (fm.pathGlobs.length > 0 || fm.module || fm.tags.length > 0)) {
+    return { ...fm, title: heading };
+  }
+  const slugTokens = path
+    .basename(filePath, ".md")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 4 && !/^(?:adr|\d+)$/.test(t) && !ADR_STOP_TOKENS.has(t));
+  return { title: heading, module: "", pathGlobs: [], tags: slugTokens };
+}
+
 /**
  * Zero-MCP path-matched SessionStart recall over verified `docs/solutions/*.md`
- * matching currently dirty git files (bounded by bytes, items, and time budget).
+ * and `docs/adr/*.md` matching currently dirty git files (bounded by bytes, items, and time budget).
  */
 export function collectSessionRecall(wsRoot, policy, opts = {}) {
   if (!policy?.recallOnSessionStart) return "";
   const solutionsDir = path.join(wsRoot, "docs", "solutions");
-  if (!fs.existsSync(solutionsDir)) return "";
+  const adrDir = path.join(wsRoot, "docs", "adr");
+  const hasSolutions = fs.existsSync(solutionsDir);
+  const hasAdrs = fs.existsSync(adrDir);
+  if (!hasSolutions && !hasAdrs) return "";
 
   const deadline = Date.now() + (opts.budgetMs ?? RECALL_SCAN_BUDGET_MS);
   const dirtyPaths = Array.isArray(opts.dirtyPaths) ? opts.dirtyPaths : getDirtyPaths(wsRoot, deadline - Date.now());
   if (dirtyPaths.length === 0) return "";
 
-  const files = listSolutionFiles(solutionsDir);
-  if (files.length === 0) return "";
+  const candidates = [];
+  if (hasSolutions) {
+    for (const f of listSolutionFiles(solutionsDir)) candidates.push({ file: f, isAdr: false });
+  }
+  if (hasAdrs) {
+    for (const f of listSolutionFiles(adrDir)) candidates.push({ file: f, isAdr: true });
+  }
+  if (candidates.length === 0) return "";
 
   const maxItems = policy.recallMaxItems ?? 3;
   const maxBytes = policy.recallMaxBytes ?? 600;
   const matches = [];
 
-  for (const absFile of files) {
+  for (const { file: absFile, isAdr } of candidates) {
     if (matches.length >= maxItems || Date.now() > deadline) break;
     if (isLikelyBinaryFile(absFile)) continue;
     let raw;
@@ -325,16 +384,19 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
     } catch {
       continue;
     }
-    const meta = parseSolutionMeta(raw);
+    const meta = parseNoteMeta(raw, absFile, isAdr);
     if (!meta?.title) continue;
 
+    const relSol = path.relative(wsRoot, absFile).replace(/\\/g, "/");
     let matchedBy = "";
     for (const dp of dirtyPaths) {
-      if (meta.pathGlobs.some((g) => globMatchesPath(g, dp))) {
+      const normDp = dp.replace(/\\/g, "/").replace(/^\.\//, "");
+      if (normDp === relSol || /^(?:docs\/adr|docs\/solutions)\//i.test(normDp)) continue;
+      if (meta.pathGlobs.some((g) => globMatchesPath(g, normDp))) {
         matchedBy = dp;
         break;
       }
-      const segs = dp.toLowerCase().split(/[\\/._-]+/);
+      const segs = normDp.toLowerCase().split(/[\\/._-]+/);
       if (meta.module && segs.includes(meta.module.toLowerCase())) {
         matchedBy = dp;
         break;
@@ -345,7 +407,6 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
       }
     }
     if (!matchedBy) continue;
-    const relSol = path.relative(wsRoot, absFile).replace(/\\/g, "/");
     matches.push(`${relSol} ("${meta.title.slice(0, 72)}" — matches ${matchedBy})`);
   }
 
@@ -355,7 +416,7 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
   let added = 0;
   for (const item of matches) {
     const sep = added === 0 ? "" : "; ";
-    if (Buffer.byteLength(`${out}${sep}${item}`, "utf8") > maxBytes) break;
+    if (Buffer.byteLength(`${out}${sep}${item}`, "utf8") > maxBytes) continue;
     out += `${sep}${item}`;
     added += 1;
   }

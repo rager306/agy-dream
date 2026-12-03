@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.3.0] - 2026-12-03
+
+### Added
+- Extended zero-MCP `SessionStart` path-matched recall in `scripts/dream-hook.mjs` to also surface matching architectural decision records under `docs/adr/*.md` (using YAML frontmatter or `# Heading` + filename slug tokens) within the same `<= 600 B` / `<= 3` items budget.
+
 ## [1.2.1] - 2026-12-01
 
 ### Fixed

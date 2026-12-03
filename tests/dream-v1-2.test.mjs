@@ -142,6 +142,32 @@ test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontma
     assert.equal(res.action, "recalled");
     assert.equal(res.output.injectSteps.length, 1);
     assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /PreToolUse empty object causes deny/);
+
+    // ADR recall without frontmatter (heading + slug tokens) and stop-word/self-match filtering
+    fs.mkdirSync(path.join(ws, "docs", "adr"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, "docs", "adr", "0003-compaction-ledger.md"),
+      "# ADR-0003: Post-Compaction Ledger Invariants\n\nKeep ledger under 1.2KB.\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ws, "docs", "adr", "0004-use-json-for-scripts.md"),
+      "# ADR-0004: Generic JSON Scripts\n",
+      "utf8",
+    );
+    const adrRecall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/compaction-worker.mjs"] });
+    assert.match(adrRecall, /docs\/adr\/0003-compaction-ledger\.md/);
+    assert.match(adrRecall, /ADR-0003: Post-Compaction Ledger Invariants/);
+    assert.equal(
+      adrRecall.includes("0004-use-json-for-scripts"),
+      false,
+      "Generic stop-words/extensions must not match",
+    );
+    assert.equal(
+      collectSessionRecall(ws, policy, { dirtyPaths: ["docs/adr/0003-compaction-ledger.md"] }),
+      "",
+      "Editing an ADR file itself must not self-trigger recall",
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
