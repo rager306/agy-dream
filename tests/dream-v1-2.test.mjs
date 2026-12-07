@@ -95,10 +95,34 @@ test("extractSessionDelta captures CHECKPOINT summaries and negative_constraint 
     assert.equal(res.status, "completed");
     assert.equal(res.digest.delta.checkpointCount, 1);
     assert.equal(res.digest.delta.negativeConstraints.length, 1);
+    assert.equal(res.digest.delta.negativeConstraints[0].seenCount, 1);
+    assert.equal(res.digest.delta.negativeConstraints[0].confidence, 0.5);
 
     const report = renderMarkdownReport(res.digest);
     assert.match(report, /## Candidate Negative Constraints \(Invariant Bridge\)/);
     assert.match(report, /Never return empty \{\} from PreToolUse hooks/);
+
+    // Recurring negative constraint across a second session increments seenCount & confidence and sorts first
+    const tpath2 = path.join(tmp, "t2.jsonl");
+    fs.writeFileSync(
+      tpath2,
+      `${JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 3,
+        content: `<USER_REQUEST>Never return empty {} from PreToolUse hooks and never leak ${fakeSecret}</USER_REQUEST>`,
+      })}\n`,
+      "utf8",
+    );
+    fs.appendFileSync(
+      path.join(dataDir, "sessions.jsonl"),
+      `${JSON.stringify({ conversationId: "c-v14", transcriptPath: tpath2, lastSeenAt: Date.now() + 1000 })}\n`,
+    );
+    const res2 = runDreamCycle({ wsRoot: ws, dataDir, skipLock: true });
+    assert.equal(res2.status, "completed");
+    assert.equal(res2.digest.delta.negativeConstraints.length, 1);
+    assert.equal(res2.digest.delta.negativeConstraints[0].seenCount, 2);
+    assert.equal(res2.digest.delta.negativeConstraints[0].confidence, 0.7);
+    assert.match(renderMarkdownReport(res2.digest), /seen 2x, conf 0\.7/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

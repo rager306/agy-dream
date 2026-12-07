@@ -489,9 +489,80 @@ export function handleSessionStart(payload, opts = {}) {
   }
 }
 
-function readStdinPayload() {
+const MAX_STDIN_BYTES = 2 * 1024 * 1024;
+
+function readBoundedStdinAsync(maxBytes = MAX_STDIN_BYTES) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(chunks.length > 0 ? stripBom(Buffer.concat(chunks).toString("utf8")) : "");
+    };
+    try {
+      process.stdin.on("data", (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+        if (total + buf.length >= maxBytes) {
+          const remain = maxBytes - total;
+          if (remain > 0) chunks.push(buf.subarray(0, remain));
+          total = maxBytes;
+          try {
+            process.stdin.pause();
+            process.stdin.destroy();
+          } catch {}
+          finish();
+          return;
+        }
+        chunks.push(buf);
+        total += buf.length;
+      });
+      process.stdin.once("end", finish);
+      process.stdin.once("error", finish);
+      process.stdin.resume();
+    } catch {
+      finish();
+    }
+  });
+}
+
+function installHookWatchdog(deadlineMs = 2_800) {
+  const startPpid = process.ppid;
+  const hardTimer = setTimeout(
+    () => {
+      try {
+        process.stdout.write("{}");
+      } catch {}
+      process.exit(0);
+    },
+    Math.max(500, deadlineMs),
+  );
+  hardTimer.unref?.();
+
+  let pollTimer = null;
+  if (Number.isInteger(startPpid) && startPpid > 1) {
+    pollTimer = setInterval(() => {
+      if (process.ppid !== startPpid) process.exit(0);
+      try {
+        process.kill(startPpid, 0);
+      } catch (err) {
+        if (err?.code !== "EPERM") process.exit(0);
+      }
+    }, 2_000);
+    pollTimer.unref?.();
+  }
+
+  return () => {
+    clearTimeout(hardTimer);
+    if (pollTimer) clearInterval(pollTimer);
+  };
+}
+
+async function readStdinPayloadAsync() {
   try {
-    const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+    const raw = (await readBoundedStdinAsync()).trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -500,13 +571,16 @@ function readStdinPayload() {
   }
 }
 
-export function runCli(mode = process.argv[2] || "session-start") {
+export async function runCli(mode = process.argv[2] || "session-start") {
+  const stopWatchdog = installHookWatchdog(2_800);
   try {
-    const payload = readStdinPayload();
+    const payload = await readStdinPayloadAsync();
     const res = mode === "stop" ? handleStop(payload) : handleSessionStart(payload);
     process.stdout.write(JSON.stringify(res?.output ?? {}));
   } catch {
     process.stdout.write("{}");
+  } finally {
+    stopWatchdog();
   }
 }
 

@@ -2,6 +2,15 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.4.0] - 2026-12-07
+
+### Added
+- **Confidence-weighted recurring negative constraints:** `runDreamCycle` in `scripts/dream-audit.mjs` aggregates repeated `negative_constraint` observations with `seenCount`, deduplicated `citations` (up to 5), and bounded `confidence` (`0.5` -> `0.9`), sorting recurring constraints first in `dream-report.md`.
+
+### Security & Hardening
+- Removed workspace-relative `.agents/plugins/agy-dream` and `.` fallbacks from `hooks.json` inline ESM loaders to prevent untrusted workspace hook hijacking.
+- Added `2 MiB` bounded stdin reads and an `unref()`'d Windows/POSIX watchdog in `scripts/dream-hook.mjs`.
+
 ## [1.3.0] - 2026-12-03
 
 ### Added

@@ -107,6 +107,7 @@ test("hooks.json declares only SessionStart and Stop with working inline ESM loa
     for (const eventName of ["SessionStart", "Stop"]) {
       const cmd = lifecycle[eventName][0].command;
       assert.ok(!cmd.includes("$PLUGIN_ROOT"), `${eventName} must not shell-expand $PLUGIN_ROOT`);
+      assert.ok(!cmd.includes(".agents"), `${eventName} must not fall back to untrusted workspace .agents/plugins`);
       assert.ok(cmd.includes("dream-hook.mjs"), `${eventName} targets scripts/dream-hook.mjs`);
 
       const hit = spawnSync(cmd, {

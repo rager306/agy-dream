@@ -521,7 +521,12 @@ export function renderMarkdownReport(digest) {
       const clean = String(nc.content || "")
         .replace(/\n+/g, " ")
         .trim();
-      lines.push(`- \`[${nc.citation || "?"}]\` ${clean}`);
+      const cites =
+        Array.isArray(nc.citations) && nc.citations.length > 0 ? nc.citations.join(", ") : nc.citation || "?";
+      const seenCount = Number(nc.seenCount) || 1;
+      const conf = typeof nc.confidence === "number" ? nc.confidence.toFixed(1) : "0.5";
+      const meta = seenCount > 1 ? ` (seen ${seenCount}x, conf ${conf})` : ` (conf ${conf})`;
+      lines.push(`- \`[${cites}]\`${meta} ${clean}`);
     }
   }
   lines.push("");
@@ -627,19 +632,34 @@ export function runDreamCycle({
     const tombstoneHashes = tombstoneRows.map((r) => r.hash).filter(Boolean);
     const audit = auditWorkspace(wsRoot, resolvedPolicy, { tombstoneHashes });
 
-    const negConstraints = [];
-    const seenNeg = new Set();
+    const negMap = new Map();
     let checkpointCount = 0;
     for (const rec of mergedDelta) {
       if (rec?.role === "checkpoint") checkpointCount += 1;
       if (rec?.role === "negative_constraint" && typeof rec.content === "string") {
-        const key = rec.content.trim().toLowerCase();
-        if (key && !seenNeg.has(key) && negConstraints.length < 12) {
-          seenNeg.add(key);
-          negConstraints.push({ citation: rec.citation || "?", content: rec.content.trim() });
+        const clean = rec.content.trim();
+        const key = clean.toLowerCase().replace(/\s+/g, " ");
+        if (!key) continue;
+        const cite = rec.citation || "?";
+        const prev = negMap.get(key);
+        if (prev) {
+          prev.seenCount += 1;
+          if (!prev.citations.includes(cite) && prev.citations.length < 5) {
+            prev.citations.push(cite);
+          }
+          prev.confidence = Math.min(0.9, Number((0.3 + prev.seenCount * 0.2).toFixed(1)));
+        } else {
+          negMap.set(key, {
+            citation: cite,
+            citations: [cite],
+            content: clean,
+            seenCount: 1,
+            confidence: 0.5,
+          });
         }
       }
     }
+    const negConstraints = [...negMap.values()].sort((a, b) => b.seenCount - a.seenCount).slice(0, 12);
 
     const ranAt = new Date(nowMs).toISOString();
     const digest = {
