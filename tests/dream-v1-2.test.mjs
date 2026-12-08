@@ -151,7 +151,7 @@ test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontma
     );
 
     const policy = loadPolicy(ws, {});
-    const recall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/guard-hook.mjs"] });
+    const recall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/guard-hook.mjs"], budgetMs: 5_000 });
     assert.match(recall, /Dream Recall agy-dream@/);
     assert.match(recall, /evidence only, verify against live files/);
     assert.match(recall, /PreToolUse empty object causes deny/);
@@ -159,10 +159,10 @@ test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontma
 
     // Disabled via AGY_DREAM_RECALL=0
     const offPolicy = loadPolicy(ws, { AGY_DREAM_RECALL: "0" });
-    assert.equal(collectSessionRecall(ws, offPolicy, { dirtyPaths: ["scripts/guard-hook.mjs"] }), "");
+    assert.equal(collectSessionRecall(ws, offPolicy, { dirtyPaths: ["scripts/guard-hook.mjs"], budgetMs: 5_000 }), "");
 
     // Surface via handleSessionStart even with no unread digest
-    const res = handleSessionStart({ workspacePaths: [ws] }, { dataDir, dirtyPaths: ["hooks.json"] });
+    const res = handleSessionStart({ workspacePaths: [ws] }, { dataDir, dirtyPaths: ["hooks.json"], budgetMs: 5_000 });
     assert.equal(res.action, "recalled");
     assert.equal(res.output.injectSteps.length, 1);
     assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /PreToolUse empty object causes deny/);
@@ -179,7 +179,10 @@ test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontma
       "# ADR-0004: Generic JSON Scripts\n",
       "utf8",
     );
-    const adrRecall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/compaction-worker.mjs"] });
+    const adrRecall = collectSessionRecall(ws, policy, {
+      dirtyPaths: ["scripts/compaction-worker.mjs"],
+      budgetMs: 5_000,
+    });
     assert.match(adrRecall, /docs\/adr\/0003-compaction-ledger\.md/);
     assert.match(adrRecall, /ADR-0003: Post-Compaction Ledger Invariants/);
     assert.equal(
@@ -188,7 +191,7 @@ test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontma
       "Generic stop-words/extensions must not match",
     );
     assert.equal(
-      collectSessionRecall(ws, policy, { dirtyPaths: ["docs/adr/0003-compaction-ledger.md"] }),
+      collectSessionRecall(ws, policy, { dirtyPaths: ["docs/adr/0003-compaction-ledger.md"], budgetMs: 5_000 }),
       "",
       "Editing an ADR file itself must not self-trigger recall",
     );

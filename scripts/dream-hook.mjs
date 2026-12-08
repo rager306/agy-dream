@@ -174,7 +174,7 @@ function formatSummaryLine(digest) {
   return `[Dream agy-dream@${version}] ${parts.join("; ")} (evidence only — verify against live files). Run /dream to review and consolidate project memory.`;
 }
 
-const RECALL_SCAN_BUDGET_MS = process.platform === "win32" ? 600 : 180;
+const RECALL_SCAN_BUDGET_MS = process.platform === "win32" ? 900 : 180;
 const RECALL_MAX_FILES = 40;
 
 function listSolutionFiles(dir, out = []) {
