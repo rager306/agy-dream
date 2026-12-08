@@ -302,6 +302,25 @@ test("applyChanges blocks symlinks, Windows case-mismatch bypasses, audit-only, 
     assert.equal(staleApply.ok, false);
     assert.equal(staleApply.code, "E_STALE_SOURCE");
 
+    // Concurrent-create guard: explicit expectedSha256: null must fail when file already exists, succeed when absent
+    const concurrentCreate = applyChanges({
+      wsRoot: ws,
+      dataDir,
+      policy,
+      changes: [{ relPath: ".agents/memory/notes.md", expectedSha256: null, content: "# Overwrite\n" }],
+    });
+    assert.equal(concurrentCreate.ok, false);
+    assert.equal(concurrentCreate.code, "E_STALE_SOURCE");
+
+    const cleanCreate = applyChanges({
+      wsRoot: ws,
+      dataDir,
+      policy,
+      changes: [{ relPath: ".agents/memory/new-note.md", expectedSha256: null, content: "# Fresh Note\n- Created\n" }],
+    });
+    assert.equal(cleanCreate.ok, true);
+    assert.equal(fs.readFileSync(path.join(memDir, "new-note.md"), "utf8"), "# Fresh Note\n- Created\n");
+
     // Malicious backupFile traversal in manifest must be refused by restoreBackup
     const badBakDir = path.join(dataDir, "backups", "9999-bad");
     fs.mkdirSync(badBakDir, { recursive: true });

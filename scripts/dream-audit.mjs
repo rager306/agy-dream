@@ -833,8 +833,18 @@ export function applyChanges({
       const existed = fs.existsSync(absPath);
       const oldContent = existed ? stripBom(fs.readFileSync(absPath, "utf8")) : "";
       const liveSha = existed ? sha256Text(oldContent) : null;
-      const expectedSha = ch.expectedSha256 ?? lookupSourceHash(digest?.sourceHashes, normRel, caseInsensitive);
+      const expectedSha =
+        ch.expectedSha256 === undefined
+          ? lookupSourceHash(digest?.sourceHashes, normRel, caseInsensitive)
+          : ch.expectedSha256;
 
+      if (ch.expectedSha256 === null && existed) {
+        return {
+          ok: false,
+          code: "E_STALE_SOURCE",
+          error: `File was created concurrently since dream audit: ${normRel}`,
+        };
+      }
       if (expectedSha && liveSha !== expectedSha) {
         return {
           ok: false,

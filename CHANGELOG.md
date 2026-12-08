@@ -2,6 +2,12 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.4.1] - 2026-12-08
+
+### Fixed
+- Recognized `source: "SYSTEM_SDK"` in `isSubagentTranscript()` (`scripts/dream-lib.mjs`) for `agy >= 1.5.25` subagent and `/swarm` worker transcripts.
+- Guarded against concurrent file creation in `applyChanges()` (`scripts/dream-audit.mjs`): when a change explicitly specifies `expectedSha256: null` and the target file already exists on disk, `applyChanges` now refuses with `E_STALE_SOURCE`.
+
 ## [1.4.0] - 2026-12-07
 
 ### Added

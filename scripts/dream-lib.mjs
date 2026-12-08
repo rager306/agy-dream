@@ -240,7 +240,7 @@ export function isSubagentTranscript(transcriptPath) {
       const ev = JSON.parse(firstLine);
       return (
         ev?.type === "SYSTEM_MESSAGE" &&
-        ev?.source === "SYSTEM" &&
+        (ev?.source === "SYSTEM" || ev?.source === "SYSTEM_SDK") &&
         String(ev?.content ?? "").includes("not actually sent by the user")
       );
     } finally {

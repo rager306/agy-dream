@@ -74,9 +74,16 @@ test("isSubagentPayload, isSubagentTranscript, isWslUncPath, and resolveWorkspac
       `\uFEFF${JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: "not actually sent by the user" })}\n`,
       "utf8",
     );
+    const sdkSubTp = path.join(tmp, "sdk-sub.jsonl");
+    fs.writeFileSync(
+      sdkSubTp,
+      `${JSON.stringify({ type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", content: "not actually sent by the user" })}\n`,
+      "utf8",
+    );
     const mainTp = path.join(tmp, "main.jsonl");
     fs.writeFileSync(mainTp, `${JSON.stringify({ type: "USER_INPUT", content: "hi" })}\n`, "utf8");
     assert.equal(isSubagentTranscript(subTp), true);
+    assert.equal(isSubagentTranscript(sdkSubTp), true);
     assert.equal(isSubagentTranscript(mainTp), false);
 
     assert.equal(isWslUncPath("\\\\wsl$\\Ubuntu\\work"), true);
