@@ -70,6 +70,6 @@ After the user approves all or selected proposals:
 
 Override defaults via `.agents/dream.json` or environment variables:
 - `AGY_DREAM_AUTO=0` — disable background detached `Stop` audit (keep `/dream` purely on demand).
-- `AGY_DREAM_RECALL=0` — disable zero-MCP path-matched `SessionStart` recall over `docs/solutions/*.md` (`pathGlobs`, `module`, `tags`).
-- `AGY_DREAM_MIN_HOURS` (default `24`) and `AGY_DREAM_MIN_SESSIONS` (default `5`) — `Stop` trigger gates.
+- `AGY_DREAM_RECALL=0` — disable zero-MCP path-matched `SessionStart` recall over `docs/solutions/*.md`, `docs/adr/*.md`, and `<docs_root>/solutions/*.md` (from `.compound-engineering/config.yaml`).
+- `AGY_DREAM_MIN_HOURS` (`24`), `AGY_DREAM_MIN_SESSIONS` (`5`), `AGY_DREAM_MIN_STOPS` (`30`), and `AGY_DREAM_MIN_CHECKPOINTS` (`2`) — composite `Stop` trigger gates (`stops` OR `checkpoints` OR `sessions + hours`).
 - `AGY_DREAM_MEMORY` — custom mutable target path(s), separated by OS path delimiter (`:` on Linux/macOS, `;` on Windows).

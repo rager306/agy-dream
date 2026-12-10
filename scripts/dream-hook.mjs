@@ -18,6 +18,8 @@ import {
   readJsonlSafe,
   readLastConsolidatedAt,
   readPluginVersion,
+  resolveCeDocsRoot,
+  resolveCompactTranscriptPath,
   resolveSharedSessionId,
   resolveWorkspaceDataDir,
   resolveWorkspaceRoot,
@@ -48,21 +50,89 @@ function touchStamp(stampPath, nowMs) {
   }
 }
 
-function countPendingSessions(sessionsPath, sinceMs) {
+const MAX_CHECKPOINT_SCAN_BYTES = 2 * 1024 * 1024;
+
+function summarizePendingSessions(sessionsPath, sinceMs) {
   const rows = readJsonlSafe(sessionsPath);
   const latestById = new Map();
+  let newStops = 0;
   for (const row of rows) {
     const cid = typeof row?.conversationId === "string" ? row.conversationId.trim() : "";
     if (!cid) continue;
     const seen = Number(row.lastSeenAt) || 0;
-    const prev = latestById.get(cid) || 0;
-    if (seen > prev) latestById.set(cid, seen);
+    if (seen > sinceMs) newStops += 1;
+    const tp = typeof row?.transcriptPath === "string" ? row.transcriptPath.trim() : "";
+    const prev = latestById.get(cid);
+    if (!prev || seen >= prev.lastSeenAt) {
+      latestById.set(cid, { conversationId: cid, transcriptPath: tp, lastSeenAt: seen });
+    }
   }
-  let count = 0;
-  for (const seen of latestById.values()) {
-    if (seen > sinceMs) count += 1;
+  const pendingSessions = [];
+  for (const entry of latestById.values()) {
+    if (entry.lastSeenAt > sinceMs) pendingSessions.push(entry);
   }
-  return count;
+  return { uniqueCids: pendingSessions.length, newStops, pendingSessions };
+}
+
+function countPendingCheckpoints(pendingSessions, dataDir, target) {
+  if (target <= 0 || pendingSessions.length === 0) return 0;
+  const cursor = readJsonFileSafe(path.join(dataDir, "cursor.json")) || {};
+  let total = 0;
+  for (const sess of pendingSessions) {
+    if (total >= target) break;
+    const effPath = resolveCompactTranscriptPath(sess.transcriptPath);
+    if (!effPath || !fs.existsSync(effPath)) continue;
+    try {
+      const st = fs.statSync(effPath);
+      if (!st.isFile() || st.size === 0) continue;
+      const rawCur = cursor?.[sess.conversationId];
+      const prevStep = Number.isInteger(rawCur?.step) ? rawCur.step : Number.isInteger(rawCur) ? rawCur : -1;
+      const prevOffset = Number.isInteger(rawCur?.offset) && rawCur.offset >= 0 ? rawCur.offset : 0;
+      const prevSource = typeof rawCur?.source === "string" ? rawCur.source : "";
+      const effBase = path.basename(effPath).toLowerCase();
+      const switchedSource = effPath !== sess.transcriptPath && prevSource !== effBase;
+      const reset = !switchedSource && prevOffset > st.size;
+      const baseStep = reset ? -1 : prevStep;
+      const rawStart = switchedSource || reset ? 0 : prevOffset;
+      if (rawStart >= st.size) continue;
+
+      const bytesToRead = Math.min(st.size - rawStart, MAX_CHECKPOINT_SCAN_BYTES);
+      const readStart = st.size - bytesToRead;
+      const fd = fs.openSync(effPath, "r");
+      const buf = Buffer.alloc(bytesToRead);
+      let bytesRead = 0;
+      try {
+        while (bytesRead < bytesToRead) {
+          const n = fs.readSync(fd, buf, bytesRead, bytesToRead - bytesRead, readStart + bytesRead);
+          if (n <= 0) break;
+          bytesRead += n;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      let text = buf.subarray(0, bytesRead).toString("utf8");
+      if (readStart > rawStart) {
+        const firstNl = text.indexOf("\n");
+        text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+      }
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.includes("CHECKPOINT")) continue;
+        let ev;
+        try {
+          ev = JSON.parse(stripBom(line).trim());
+        } catch {
+          continue;
+        }
+        if (ev?.type !== "CHECKPOINT") continue;
+        if (typeof ev.step_index === "number" && ev.step_index <= baseStep) continue;
+        total += 1;
+        if (total >= target) break;
+      }
+    } catch {
+      // fail open
+    }
+  }
+  return total;
 }
 
 function defaultSpawnWorker(wsRoot, dataDir) {
@@ -93,7 +163,7 @@ export function handleStop(payload, opts = {}) {
       return { action: "skip", reason: "subagent", output: {} };
     }
     const wsRoot = resolveWorkspaceRoot(payload);
-    if (!wsRoot) {
+    if (!wsRoot || !fs.existsSync(wsRoot)) {
       return { action: "skip", reason: "no_workspace", output: {} };
     }
 
@@ -111,7 +181,7 @@ export function handleStop(payload, opts = {}) {
     if (!policy.auto) {
       try {
         if (fs.existsSync(sessionsPath) && fs.statSync(sessionsPath).size > 32 * 1024) {
-          compactSessionsJsonl(sessionsPath, policy.maxSessionsRetained);
+          compactSessionsJsonl(sessionsPath, policy.maxSessionsRetained, { pruneMissing: true });
         }
       } catch {
         // fail open
@@ -119,23 +189,44 @@ export function handleStop(payload, opts = {}) {
       return { action: "recorded", reason: "auto_disabled", output: {} };
     }
 
-    // Time gate reads `.last-consolidated` (updated only on commit), never active `.consolidate-lock`
+    // Composite trigger (Letta-style):
+    //   (newStops >= minStops) OR (newCheckpoints >= minCheckpoints)
+    //   OR (uniqueCids >= minSessions AND elapsedMs >= minHours)
+    // Time gate reads `.last-consolidated` (updated only on commit), never active `.consolidate-lock`.
     const lastConsolidatedAt = readLastConsolidatedAt(dataDir);
     const minIntervalMs = policy.minHours * 3_600_000;
-    if (lastConsolidatedAt > 0 && nowMs - lastConsolidatedAt < minIntervalMs) {
-      return { action: "gate_closed", reason: "time_gate", output: {} };
-    }
+    const withinTimeGate = lastConsolidatedAt > 0 && nowMs - lastConsolidatedAt < minIntervalMs;
 
     const scanStampPath = path.join(dataDir, ".scan-stamp");
     const lastScanMs = readStampMs(scanStampPath);
     if (lastScanMs > 0 && nowMs - lastScanMs < policy.scanThrottleMs) {
-      return { action: "gate_closed", reason: "scan_throttle", output: {} };
+      return { action: "gate_closed", reason: withinTimeGate ? "time_gate" : "scan_throttle", output: {} };
     }
 
-    const pending = countPendingSessions(sessionsPath, lastConsolidatedAt);
-    if (pending < policy.minSessions) {
+    const { uniqueCids, newStops, pendingSessions } = summarizePendingSessions(sessionsPath, lastConsolidatedAt);
+    let trigger = "";
+    let newCheckpoints = 0;
+    if (!withinTimeGate && uniqueCids >= policy.minSessions) {
+      trigger = "sessions";
+    } else if (newStops >= policy.minStops) {
+      trigger = "stops";
+    } else {
+      newCheckpoints = countPendingCheckpoints(pendingSessions, dataDir, policy.minCheckpoints);
+      if (newCheckpoints >= policy.minCheckpoints) {
+        trigger = "checkpoints";
+      }
+    }
+
+    if (!trigger) {
       touchStamp(scanStampPath, nowMs);
-      return { action: "gate_closed", reason: "session_gate", pending, output: {} };
+      return {
+        action: "gate_closed",
+        reason: withinTimeGate ? "time_gate" : "session_gate",
+        pending: uniqueCids,
+        newStops,
+        newCheckpoints,
+        output: {},
+      };
     }
 
     const lockPath = path.join(dataDir, ".consolidate-lock");
@@ -148,7 +239,7 @@ export function handleStop(payload, opts = {}) {
     touchStamp(scanStampPath, nowMs);
     const spawnWorker = opts.spawnWorker ?? defaultSpawnWorker;
     spawnWorker(wsRoot, dataDir);
-    return { action: "dispatched", pending, output: {} };
+    return { action: "dispatched", pending: uniqueCids, newStops, newCheckpoints, trigger, output: {} };
   } catch {
     return { action: "error", output: {} };
   }
@@ -352,24 +443,46 @@ function parseNoteMeta(raw, filePath, isAdr = false) {
  */
 export function collectSessionRecall(wsRoot, policy, opts = {}) {
   if (!policy?.recallOnSessionStart) return "";
-  const solutionsDir = path.join(wsRoot, "docs", "solutions");
-  const adrDir = path.join(wsRoot, "docs", "adr");
-  const hasSolutions = fs.existsSync(solutionsDir);
-  const hasAdrs = fs.existsSync(adrDir);
-  if (!hasSolutions && !hasAdrs) return "";
+  const ceDocsRoot = resolveCeDocsRoot(wsRoot);
+  const solutionDirs = [path.join(wsRoot, "docs", "solutions")];
+  const adrDirs = [path.join(wsRoot, "docs", "adr")];
+  if (ceDocsRoot) {
+    const ceSol = path.join(wsRoot, ceDocsRoot, "solutions");
+    if (path.resolve(ceSol) !== path.resolve(solutionDirs[0])) solutionDirs.push(ceSol);
+    const ceAdr = path.join(wsRoot, ceDocsRoot, "adr");
+    if (path.resolve(ceAdr) !== path.resolve(adrDirs[0])) adrDirs.push(ceAdr);
+  }
+  const existingSolutionDirs = solutionDirs.filter((d) => fs.existsSync(d));
+  const existingAdrDirs = adrDirs.filter((d) => fs.existsSync(d));
+  if (existingSolutionDirs.length === 0 && existingAdrDirs.length === 0) return "";
 
   const deadline = Date.now() + (opts.budgetMs ?? RECALL_SCAN_BUDGET_MS);
   const dirtyPaths = Array.isArray(opts.dirtyPaths) ? opts.dirtyPaths : getDirtyPaths(wsRoot, deadline - Date.now());
   if (dirtyPaths.length === 0) return "";
 
   const candidates = [];
-  if (hasSolutions) {
-    for (const f of listSolutionFiles(solutionsDir)) candidates.push({ file: f, isAdr: false });
+  const seenFiles = new Set();
+  for (const dir of existingSolutionDirs) {
+    for (const f of listSolutionFiles(dir)) {
+      const resolved = path.resolve(f);
+      if (seenFiles.has(resolved)) continue;
+      seenFiles.add(resolved);
+      candidates.push({ file: f, isAdr: false });
+    }
   }
-  if (hasAdrs) {
-    for (const f of listSolutionFiles(adrDir)) candidates.push({ file: f, isAdr: true });
+  for (const dir of existingAdrDirs) {
+    for (const f of listSolutionFiles(dir)) {
+      const resolved = path.resolve(f);
+      if (seenFiles.has(resolved)) continue;
+      seenFiles.add(resolved);
+      candidates.push({ file: f, isAdr: true });
+    }
   }
   if (candidates.length === 0) return "";
+
+  const selfSkipPrefixes = [...existingSolutionDirs, ...existingAdrDirs].map(
+    (d) => `${path.relative(wsRoot, d).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`,
+  );
 
   const maxItems = policy.recallMaxItems ?? 3;
   const maxBytes = policy.recallMaxBytes ?? 600;
@@ -391,7 +504,8 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
     let matchedBy = "";
     for (const dp of dirtyPaths) {
       const normDp = dp.replace(/\\/g, "/").replace(/^\.\//, "");
-      if (normDp === relSol || /^(?:docs\/adr|docs\/solutions)\//i.test(normDp)) continue;
+      const normDpLower = normDp.toLowerCase();
+      if (normDp === relSol || selfSkipPrefixes.some((pfx) => normDpLower.startsWith(pfx))) continue;
       if (meta.pathGlobs.some((g) => globMatchesPath(g, normDp))) {
         matchedBy = dp;
         break;
@@ -448,7 +562,14 @@ export function handleSessionStart(payload, opts = {}) {
     const hasUnreadDigest = Boolean(digest && digest.surfaced !== true);
     const findingsCount = Array.isArray(digest?.findings) ? digest.findings.length : 0;
     const newSessions = Number(digest?.delta?.sessionsWithNewSteps) || 0;
-    const digestActionable = hasUnreadDigest && (findingsCount > 0 || newSessions >= policy.minSessions);
+    const checkpointCount = Number(digest?.delta?.checkpointCount) || 0;
+    const negCount = Array.isArray(digest?.delta?.negativeConstraints) ? digest.delta.negativeConstraints.length : 0;
+    const digestActionable =
+      hasUnreadDigest &&
+      (findingsCount > 0 ||
+        newSessions >= policy.minSessions ||
+        checkpointCount >= policy.minCheckpoints ||
+        negCount > 0);
 
     if (!digestActionable) {
       if (recallLine) {

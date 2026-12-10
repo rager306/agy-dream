@@ -58,6 +58,8 @@ export const DEFAULT_POLICY = Object.freeze({
   auto: true,
   minHours: 24,
   minSessions: 5,
+  minStops: 30,
+  minCheckpoints: 2,
   scanThrottleMs: 10 * 60 * 1000,
   lockStaleMs: 60 * 60 * 1000,
   maxSessionsRetained: 50,
@@ -435,6 +437,8 @@ export function loadPolicy(wsRoot, env = process.env) {
     auto: typeof repoCfg?.auto === "boolean" ? repoCfg.auto : DEFAULT_POLICY.auto,
     minHours: parsePosNum(repoCfg?.minHours, DEFAULT_POLICY.minHours, { min: 0.01 }),
     minSessions: Math.floor(parsePosNum(repoCfg?.minSessions, DEFAULT_POLICY.minSessions, { min: 1 })),
+    minStops: Math.floor(parsePosNum(repoCfg?.minStops, DEFAULT_POLICY.minStops, { min: 1 })),
+    minCheckpoints: Math.floor(parsePosNum(repoCfg?.minCheckpoints, DEFAULT_POLICY.minCheckpoints, { min: 1 })),
     scanThrottleMs: parsePosNum(repoCfg?.scanThrottleMs, DEFAULT_POLICY.scanThrottleMs, { min: 0 }),
     lockStaleMs: parsePosNum(repoCfg?.lockStaleMs, DEFAULT_POLICY.lockStaleMs, { min: 1000 }),
     maxSessionsRetained: Math.floor(
@@ -483,6 +487,8 @@ export function loadPolicy(wsRoot, env = process.env) {
   policy.recallOnSessionStart = parseBoolEnv(env.AGY_DREAM_RECALL, policy.recallOnSessionStart);
   policy.minHours = parsePosNum(env.AGY_DREAM_MIN_HOURS, policy.minHours, { min: 0.01 });
   policy.minSessions = Math.floor(parsePosNum(env.AGY_DREAM_MIN_SESSIONS, policy.minSessions, { min: 1 }));
+  policy.minStops = Math.floor(parsePosNum(env.AGY_DREAM_MIN_STOPS, policy.minStops, { min: 1 }));
+  policy.minCheckpoints = Math.floor(parsePosNum(env.AGY_DREAM_MIN_CHECKPOINTS, policy.minCheckpoints, { min: 1 }));
 
   const memOverride = (env.AGY_DREAM_MEMORY || "").trim();
   if (memOverride) {
@@ -685,5 +691,72 @@ export function rollbackLock(lockPath) {
     fs.rmSync(lockPath, { force: true });
   } catch {
     // best-effort fail-open
+  }
+}
+
+/**
+ * Prefer the compact sibling `transcript.jsonl` over `transcript_full.jsonl`
+ * when Antigravity passes the full multi-MB transcript path to hooks.
+ */
+export function resolveCompactTranscriptPath(transcriptPath) {
+  if (typeof transcriptPath !== "string" || !transcriptPath.trim()) return "";
+  const trimmed = transcriptPath.trim();
+  if (path.basename(trimmed).toLowerCase() === "transcript_full.jsonl") {
+    const compactSibling = path.join(path.dirname(trimmed), "transcript.jsonl");
+    try {
+      if (fs.statSync(compactSibling).isFile()) return compactSibling;
+    } catch {
+      // fall back to original path
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Read a safe repo-relative `docs_root` from `.compound-engineering/config.yaml`
+ * (never `config.local.yaml`; rejects absolute paths, `..` traversal, and `.git`).
+ */
+export function resolveCeDocsRoot(wsRoot) {
+  if (!wsRoot || typeof wsRoot !== "string") return "";
+  const cfgPath = path.join(wsRoot, ".compound-engineering", "config.yaml");
+  try {
+    const st = fs.statSync(cfgPath);
+    if (!st.isFile() || st.size === 0 || st.size > 32 * 1024) return "";
+    const raw = stripBom(fs.readFileSync(cfgPath, "utf8"));
+    const match = /^docs_root:[ \t]*(.+)$/m.exec(raw);
+    if (!match) return "";
+    let val = match[1].trim();
+    const quotedMatch = /^"([^"]+)"(?:\s+#.*)?$|^'([^']+)'(?:\s+#.*)?$/.exec(val);
+    if (quotedMatch) {
+      val = (quotedMatch[1] ?? quotedMatch[2] ?? "").trim();
+    } else {
+      val = val.replace(/\s+#.*$/, "").trim();
+    }
+    if (!val) return "";
+    const posix = val.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!posix || path.isAbsolute(val) || /^[a-z]:/i.test(val) || posix.startsWith("/")) return "";
+    const parts = posix.split("/");
+    if (parts.some((p) => p === "" || p === "." || p === ".." || p.toLowerCase() === ".git")) return "";
+    const resolvedWs = fs.realpathSync(path.resolve(wsRoot));
+    const resolvedTarget = path.resolve(resolvedWs, posix);
+    const rel = path.relative(resolvedWs, resolvedTarget);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return "";
+    // Also verify symlink-resolved containment if target or ancestor exists
+    let cur = resolvedTarget;
+    while (true) {
+      try {
+        const realCur = fs.realpathSync(cur);
+        const realRel = path.relative(resolvedWs, realCur);
+        if (realRel.startsWith("..") || path.isAbsolute(realRel)) return "";
+        break;
+      } catch {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+    return posix;
+  } catch {
+    return "";
   }
 }

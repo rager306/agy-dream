@@ -3,11 +3,13 @@
 // and step watermark in cursor.json, filters high-signal turns, redacts secrets,
 // and emits standard JSONL records ({ role, content, ts, citation: "<cid>:<step>" }).
 import fs from "node:fs";
+import path from "node:path";
 import {
   DEFAULT_POLICY,
   isSubagentTranscript,
   readJsonlSafe,
   redactSecrets,
+  resolveCompactTranscriptPath,
   stripBom,
   writeFileAtomic,
 } from "./dream-lib.mjs";
@@ -46,15 +48,20 @@ function stripStepMetaPrefix(text) {
  * Deduplicate and compact append-only sessions.jsonl inside the locked worker.
  * Keeps the newest entry per conversationId, bounded to maxRetained.
  */
-export function compactSessionsJsonl(sessionsPath, maxRetained = DEFAULT_POLICY.maxSessionsRetained) {
+export function compactSessionsJsonl(sessionsPath, maxRetained = DEFAULT_POLICY.maxSessionsRetained, opts = {}) {
   const raw = readJsonlSafe(sessionsPath);
   if (raw.length === 0) return [];
+  const pruneMissing = opts.pruneMissing === true;
 
   const byId = new Map();
   for (const row of raw) {
     const cid = typeof row?.conversationId === "string" ? row.conversationId.trim() : "";
     const tp = typeof row?.transcriptPath === "string" ? row.transcriptPath.trim() : "";
     if (!cid || !tp) continue;
+    if (pruneMissing) {
+      const eff = resolveCompactTranscriptPath(tp);
+      if (!eff || !fs.existsSync(eff)) continue;
+    }
     const seen = Number(row.lastSeenAt) || 0;
     const prev = byId.get(cid);
     if (!prev || seen >= prev.lastSeenAt) {
@@ -91,14 +98,15 @@ function extractUserContent(raw) {
 }
 
 function normalizeCursorEntry(raw) {
-  if (Number.isInteger(raw)) return { step: raw, offset: 0 };
+  if (Number.isInteger(raw)) return { step: raw, offset: 0, source: "" };
   if (raw && typeof raw === "object") {
     return {
       step: Number.isInteger(raw.step) ? raw.step : -1,
       offset: Number.isInteger(raw.offset) && raw.offset >= 0 ? raw.offset : 0,
+      source: typeof raw.source === "string" ? raw.source : "",
     };
   }
-  return { step: -1, offset: 0 };
+  return { step: -1, offset: 0, source: "" };
 }
 
 /**
@@ -174,15 +182,20 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
   let sessionsWithNewSteps = 0;
 
   for (const sess of sessions) {
-    if (!sess?.conversationId || !sess?.transcriptPath || !fs.existsSync(sess.transcriptPath)) continue;
-    if (isSubagentTranscript(sess.transcriptPath)) continue;
+    if (!sess?.conversationId || !sess?.transcriptPath) continue;
+    const effectivePath = resolveCompactTranscriptPath(sess.transcriptPath);
+    if (!effectivePath || !fs.existsSync(effectivePath)) continue;
+    if (isSubagentTranscript(effectivePath)) continue;
 
     const prev = normalizeCursorEntry(nextCursor[sess.conversationId]);
+    const effectiveBase = path.basename(effectivePath).toLowerCase();
+    const switchedSource = effectivePath !== sess.transcriptPath && prev.source !== effectiveBase;
+    const startOffset = switchedSource ? 0 : prev.offset;
     let rows;
     let nextOffset;
     let wasReset = false;
     try {
-      const res = readJsonlIncremental(sess.transcriptPath, prev.offset);
+      const res = readJsonlIncremental(effectivePath, startOffset);
       rows = res.rows;
       nextOffset = res.nextOffset;
       wasReset = res.reset === true;
@@ -260,8 +273,8 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
       }
     }
 
-    if (wasReset || maxStep > prev.step || nextOffset !== prev.offset) {
-      nextCursor[sess.conversationId] = { step: maxStep, offset: nextOffset };
+    if (wasReset || switchedSource || maxStep > prev.step || nextOffset !== prev.offset) {
+      nextCursor[sess.conversationId] = { step: maxStep, offset: nextOffset, source: effectiveBase };
       if (addedForSession > 0) sessionsWithNewSteps += 1;
     }
   }

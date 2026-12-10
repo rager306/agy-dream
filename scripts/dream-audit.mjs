@@ -612,7 +612,7 @@ export function runDreamCycle({
     const tombstonesPath = path.join(resolvedDataDir, "tombstones.jsonl");
     const runsPath = path.join(resolvedDataDir, "runs.jsonl");
 
-    const sessions = compactSessionsJsonl(sessionsPath, resolvedPolicy.maxSessionsRetained);
+    const sessions = compactSessionsJsonl(sessionsPath, resolvedPolicy.maxSessionsRetained, { pruneMissing: true });
 
     // Guard against resetting cursor.json on transient read failure (CODING_STANDARDS.md)
     const cursorExists = fs.existsSync(cursorPath);

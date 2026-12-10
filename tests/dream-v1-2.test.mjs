@@ -4,9 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { renderMarkdownReport, runDreamCycle } from "../scripts/dream-audit.mjs";
-import { extractSessionDelta } from "../scripts/dream-extract.mjs";
-import { collectSessionRecall, globMatchesPath, handleSessionStart } from "../scripts/dream-hook.mjs";
-import { isLikelyBinaryFile, loadPolicy, resolveSharedSessionId } from "../scripts/dream-lib.mjs";
+import { compactSessionsJsonl, extractSessionDelta } from "../scripts/dream-extract.mjs";
+import { collectSessionRecall, globMatchesPath, handleSessionStart, handleStop } from "../scripts/dream-hook.mjs";
+import {
+  appendJsonlSafe,
+  commitLock,
+  isLikelyBinaryFile,
+  loadPolicy,
+  resolveCeDocsRoot,
+  resolveCompactTranscriptPath,
+  resolveSharedSessionId,
+} from "../scripts/dream-lib.mjs";
 
 test("globMatchesPath handles **, **/, *, and ? without corrupting regex semantics", () => {
   assert.equal(globMatchesPath("src/**/*.ts", "src/a/b/c.ts"), true);
@@ -195,6 +203,130 @@ test("zero-MCP SessionStart recall matches dirty files to docs/solutions frontma
       "",
       "Editing an ADR file itself must not self-trigger recall",
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v1.5.0: composite Stop trigger (minStops & minCheckpoints), compact transcript preference, CE docs_root recall, and missing-transcript pruning", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dream-v150-"));
+  try {
+    const ws = path.join(tmp, "repo");
+    const dataDir = path.join(tmp, "data");
+    fs.mkdirSync(path.join(ws, ".compound-engineering", "artifacts", "solutions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, ".compound-engineering", "config.yaml"),
+      "docs_root: .compound-engineering/artifacts\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ws, ".compound-engineering", "artifacts", "solutions", "ce-note.md"),
+      [
+        "---",
+        'title: "CE artifacts solution note"',
+        "module: worker",
+        'pathGlobs: ["scripts/worker*.mjs"]',
+        "---",
+        "# Body",
+      ].join("\n"),
+      "utf8",
+    );
+    assert.equal(resolveCeDocsRoot(ws), ".compound-engineering/artifacts");
+
+    // CE docs_root solutions recall works and skips self-edits
+    const policy = loadPolicy(ws, { AGY_DREAM_MIN_STOPS: "4", AGY_DREAM_MIN_CHECKPOINTS: "2" });
+    assert.equal(policy.minStops, 4);
+    assert.equal(policy.minCheckpoints, 2);
+    const ceRecall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/worker-main.mjs"], budgetMs: 5_000 });
+    assert.match(ceRecall, /CE artifacts solution note/);
+    assert.equal(
+      collectSessionRecall(ws, policy, {
+        dirtyPaths: [".compound-engineering/artifacts/solutions/ce-note.md"],
+        budgetMs: 5_000,
+      }),
+      "",
+    );
+
+    // Unsafe traversal docs_root must be rejected; quoted value with trailing comment must parse
+    const badWs = path.join(tmp, "bad-repo");
+    fs.mkdirSync(path.join(badWs, ".compound-engineering"), { recursive: true });
+    fs.writeFileSync(path.join(badWs, ".compound-engineering", "config.yaml"), "docs_root: ../escape\n", "utf8");
+    assert.equal(resolveCeDocsRoot(badWs), "");
+    fs.writeFileSync(
+      path.join(badWs, ".compound-engineering", "config.yaml"),
+      'docs_root: ".compound-engineering/artifacts" # CE root\n',
+      "utf8",
+    );
+    assert.equal(resolveCeDocsRoot(badWs), ".compound-engineering/artifacts");
+
+    // Prefer sibling compact transcript.jsonl over transcript_full.jsonl
+    const logsDir = path.join(tmp, "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    const fullTp = path.join(logsDir, "transcript_full.jsonl");
+    const compactTp = path.join(logsDir, "transcript.jsonl");
+    fs.writeFileSync(
+      fullTp,
+      `${JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>from full</USER_REQUEST>" })}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      compactTp,
+      `${[
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>from compact</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 2, type: "CHECKPOINT", content: "## Summary\nFirst compaction" }),
+        JSON.stringify({ step_index: 3, type: "CHECKPOINT", content: "## Summary\nSecond compaction" }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    assert.equal(resolveCompactTranscriptPath(fullTp), compactTp);
+    const delta = extractSessionDelta([{ conversationId: "cid-compact", transcriptPath: fullTp }], {}, policy);
+    assert.equal(delta.records[0].content, "from compact");
+    assert.equal(delta.nextCursor["cid-compact"].source, "transcript.jsonl");
+
+    // Composite Stop trigger 1: single long session hits minCheckpoints=2 even within 24h time_gate after scanThrottleMs
+    const t0 = 1_700_000_000_000;
+    const dispatched = [];
+    const spawnWorker = (w, d) => dispatched.push({ w, d });
+    commitLock(path.join(dataDir, ".consolidate-lock"), { nowMs: t0 });
+    const ckptRes = handleStop(
+      { conversationId: "cid-single", transcriptPath: fullTp, workspacePaths: [ws] },
+      { dataDir, policy, nowMs: t0 + 15 * 60 * 1000, spawnWorker },
+    );
+    assert.equal(ckptRes.action, "dispatched");
+    assert.equal(ckptRes.trigger, "checkpoints");
+    assert.equal(dispatched.length, 1);
+
+    // Composite Stop trigger 2: single long session hits minStops=4 with zero checkpoints
+    const dataDirStops = path.join(tmp, "data-stops");
+    const noCkptTp = path.join(logsDir, "no-ckpt.jsonl");
+    fs.writeFileSync(noCkptTp, `${JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "hi" })}\n`, "utf8");
+    const sessionsStops = path.join(dataDirStops, "sessions.jsonl");
+    for (let i = 0; i < 3; i += 1) {
+      appendJsonlSafe(sessionsStops, {
+        conversationId: "cid-long",
+        transcriptPath: noCkptTp,
+        lastSeenAt: t0 + i * 1000,
+      });
+    }
+    const stopRes = handleStop(
+      { conversationId: "cid-long", transcriptPath: noCkptTp, workspacePaths: [ws] },
+      { dataDir: dataDirStops, policy, nowMs: t0 + 20 * 60 * 1000, spawnWorker },
+    );
+    assert.equal(stopRes.action, "dispatched");
+    assert.equal(stopRes.trigger, "stops");
+    assert.equal(stopRes.newStops, 4);
+
+    // compactSessionsJsonl with pruneMissing drops vanished worktree transcripts
+    const prunePath = path.join(tmp, "prune-sessions.jsonl");
+    appendJsonlSafe(prunePath, { conversationId: "live", transcriptPath: compactTp, lastSeenAt: 100 });
+    appendJsonlSafe(prunePath, {
+      conversationId: "dead-wt",
+      transcriptPath: path.join(tmp, "vanished", "transcript.jsonl"),
+      lastSeenAt: 200,
+    });
+    const pruned = compactSessionsJsonl(prunePath, 50, { pruneMissing: true });
+    assert.equal(pruned.length, 1);
+    assert.equal(pruned[0].conversationId, "live");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

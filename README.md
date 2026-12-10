@@ -27,11 +27,11 @@ agy plugin install https://github.com/rager306/agy-dream
 ### Two-Tier Split
 1. **Tier 1 — Mechanical Drift Audit & Redacted Delta (`$0`, Node ESM):**
    - `Stop` hook appends `{ conversationId, transcriptPath, lastSeenAt }` to workspace-scoped `sessions.jsonl` (lock-free `O_APPEND`, `<3 ms`), skipping subagents, unsafe OS/home roots, and Windows WSL UNC paths.
-   - Cheapest-first gate funnel (`>= 24h` via `.last-consolidated` mtime -> `10 min` scan throttle -> `>= 5` new workspace sessions -> separate `.consolidate-lock` PID+`mtime` lock with 1h stale guard and failure rollback) spawns a **detached** worker (`dream-audit.mjs --worker`) so `Stop` never blocks.
-   - Extracts incremental high-signal turns from Antigravity `transcript.jsonl` (redacting secrets before truncation, stripping compaction preamble boilerplate, and classifying recurring user prohibitions as `negative_constraint` plus compaction `checkpoint` summaries) into standard `delta-latest.jsonl` (`{ role, content, ts, citation: "<cid>:<step>" }`).
+   - Composite gate funnel (Letta-style): triggers detached worker (`dream-audit.mjs --worker`) when `(newStops >= 30) OR (newCheckpoints >= 2) OR (uniqueCids >= 5 AND elapsed >= 24h)` subject to `10 min` scan throttle and `.consolidate-lock` PID+`mtime` lock (so long-lived single-CID Herdr sessions consolidate reliably too).
+   - Extracts incremental high-signal turns from Antigravity `transcript.jsonl` (preferring compact sibling `transcript.jsonl` over `transcript_full.jsonl` when present, pruning vanished worktree transcripts, redacting secrets before truncation, stripping compaction preamble boilerplate, and classifying recurring user prohibitions as `negative_constraint` plus compaction `checkpoint` summaries) into standard `delta-latest.jsonl` (`{ role, content, ts, citation: "<cid>:<step>" }`).
    - Runs 6 deterministic live-repo checks (7 finding types): dead local links (ignoring inline code and non-file URI schemes), unanchored relative dates, normalized Jaccard duplicates, read-only policy duplicates & polarity conflicts (`policy-duplicate`, `policy-conflict`), `MEMORY.md` size cap (`<= 200 lines / 25 KB`), and `docs/solutions/*.md` frontmatter hygiene (exempting `README.md`/`MEMORY.md` indexes).
 2. **Tier 2 — On-Demand `/dream` Semantic Consolidation (`1x` AGY quota):**
-   - `SessionStart` surfaces a concise `injectSteps` hint once per unread actionable digest and optionally appends bounded (`<= 600 B`, `<= 3` items) zero-MCP path-matched recall pointers from `docs/solutions/*.md` and `docs/adr/*.md` (`pathGlobs`, `module`, `tags`, or ADR slug tokens) matching dirty git files.
+   - `SessionStart` surfaces a concise `injectSteps` hint once per unread actionable digest and optionally appends bounded (`<= 600 B`, `<= 3` items) zero-MCP path-matched recall pointers from `docs/solutions/*.md`, `docs/adr/*.md`, and `<docs_root>/solutions/*.md` (auto-discovered from `.compound-engineering/config.yaml`) matching dirty git files.
    - `dream-report.md` surfaces `Candidate Negative Constraints (Invariant Bridge)` for manual promotion into `## Invariants` in `AGENTS.md` or `.agy-invariants.md` (automatically preserved across compactions by `agy-workflow-hygiene`).
    - Invoking `/dream` runs the 4-phase consolidation (`Orient -> Gather -> Consolidate -> Prune & Stage`) in a fresh built-in `research`/`self` subagent (or inline in standalone IDE) over the compact digest and delta.
    - `dream-audit.mjs apply` enforces authority separation (`AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md` are `audit-only`), canonical realpath & symlink rejection, SHA-256 optimistic concurrency, bounded shrink (`<= 50%`), tombstone non-resurrection, bounded backups (`maxBackupsRetained: 20`) under `PLUGIN_DATA`, and 1-command `restore`.
@@ -48,8 +48,10 @@ agy plugin install https://github.com/rager306/agy-dream
 | --- | --- | --- |
 | `AGY_DREAM_AUTO` | `1` | Set to `0` / `false` / `off` to disable detached `Stop` auto-audit |
 | `AGY_DREAM_RECALL` | `1` | Set to `0` / `false` / `off` to disable zero-MCP path-matched `SessionStart` recall |
-| `AGY_DREAM_MIN_HOURS` | `24` | Minimum hours between automatic background audits |
-| `AGY_DREAM_MIN_SESSIONS` | `5` | Minimum distinct new workspace sessions required to trigger |
+| `AGY_DREAM_MIN_HOURS` | `24` | Minimum hours between normal multi-session background audits |
+| `AGY_DREAM_MIN_SESSIONS` | `5` | Minimum distinct new workspace sessions required for the multi-session trigger |
+| `AGY_DREAM_MIN_STOPS` | `30` | New `Stop` turns since last consolidation that trigger background audit (even inside a single long session) |
+| `AGY_DREAM_MIN_CHECKPOINTS` | `2` | New compaction `CHECKPOINT` events since last consolidation that trigger background audit |
 | `AGY_DREAM_MEMORY` | `MEMORY.md`, `.agents/memory`, `docs/solutions` | Custom mutable target path(s), separated by OS path delimiter |
 | `AGY_DREAM_DATA_DIR` | `PLUGIN_DATA` or derived app data dir | Override writable workspace state directory |
 

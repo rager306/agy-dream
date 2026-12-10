@@ -2,6 +2,13 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.5.0] - 2026-12-10
+
+### Fixed
+- **Composite Letta-style `Stop` trigger (`scripts/dream-hook.mjs`, `scripts/dream-lib.mjs`):** Replaced the `uniqueCids >= 5` deadlock on long-lived single-session Herdr workflows with a composite trigger: `(newStops >= 30) OR (newCheckpoints >= 2) OR (uniqueCids >= 5 AND elapsed >= 24h)` (configurable via `minStops`/`minCheckpoints` in `.agents/dream.json` and `AGY_DREAM_MIN_STOPS`/`AGY_DREAM_MIN_CHECKPOINTS`). Also updated `handleSessionStart` to surface unread digests carrying checkpoints or negative constraints even from single-session deltas.
+- **Compact transcript preference & stale worktree pruning (`scripts/dream-lib.mjs`, `scripts/dream-extract.mjs`, `scripts/dream-audit.mjs`):** Automatically prefers sibling `transcript.jsonl` over multi-MB `transcript_full.jsonl` with source-aware cursor switching, and prunes vanished worktree transcript entries during `compactSessionsJsonl(..., { pruneMissing: true })`.
+- **Compound Engineering `docs_root` recall (`scripts/dream-hook.mjs`, `scripts/dream-lib.mjs`):** `collectSessionRecall()` now safely parses repo-relative `docs_root` from `.compound-engineering/config.yaml` and includes `<docs_root>/solutions` and `<docs_root>/adr` alongside `docs/solutions` and `docs/adr`.
+
 ## [1.4.1] - 2026-12-08
 
 ### Fixed
