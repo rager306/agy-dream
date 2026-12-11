@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.6.0] - 2026-12-11
+
+### Added
+- **Opt-in `gemini-decision-1` sleep triage (`scripts/dream-decision.mjs`, `scripts/dream-audit.mjs`, `scripts/dream-lib.mjs`):** When explicitly enabled via `AGY_DREAM_DECISION_TRIAGE=on` (or `"decisionTriage": true` in `.agents/dream.json`) and `GEMINI_API_KEY` is present, the detached `Stop` worker and `/dream` CLI run a single zero-output-token `POST /v1beta/decisions` pass over already-redacted `delta-latest.jsonl` records while holding `.consolidate-lock`. Demotes regex false positives on `negative_constraint`, promotes missed multilingual standing constraints (e.g. non-English policy rules), records `durableLearnings` and triage telemetry in `dream-digest.json` / `dream-report.md`, and fails open cleanly to Tier-1 deterministic output on missing key, timeout, or API error.
+
 ## [1.5.0] - 2026-12-10
 
 ### Fixed

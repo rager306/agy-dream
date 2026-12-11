@@ -71,6 +71,12 @@ export const DEFAULT_POLICY = Object.freeze({
   checkpointMaxChars: 600,
   extractCheckpoints: true,
   extractNegativeConstraints: true,
+  decisionTriage: false,
+  decisionModel: "gemini-decision-1",
+  decisionLearnThreshold: 0.6,
+  decisionNegThreshold: 0.5,
+  decisionMaxItems: 40,
+  decisionTimeoutMs: 8_000,
   recallOnSessionStart: true,
   recallMaxItems: 3,
   recallMaxBytes: 600,
@@ -462,6 +468,26 @@ export function loadPolicy(wsRoot, env = process.env) {
       typeof repoCfg?.extractNegativeConstraints === "boolean"
         ? repoCfg.extractNegativeConstraints
         : DEFAULT_POLICY.extractNegativeConstraints,
+    decisionTriage:
+      typeof repoCfg?.decisionTriage === "boolean" ? repoCfg.decisionTriage : DEFAULT_POLICY.decisionTriage,
+    decisionModel:
+      typeof repoCfg?.decisionModel === "string" && repoCfg.decisionModel.trim()
+        ? repoCfg.decisionModel.trim()
+        : DEFAULT_POLICY.decisionModel,
+    decisionLearnThreshold: parsePosNum(repoCfg?.decisionLearnThreshold, DEFAULT_POLICY.decisionLearnThreshold, {
+      min: 0.05,
+      max: 0.98,
+    }),
+    decisionNegThreshold: parsePosNum(repoCfg?.decisionNegThreshold, DEFAULT_POLICY.decisionNegThreshold, {
+      min: 0.05,
+      max: 0.98,
+    }),
+    decisionMaxItems: Math.floor(
+      parsePosNum(repoCfg?.decisionMaxItems, DEFAULT_POLICY.decisionMaxItems, { min: 1, max: 200 }),
+    ),
+    decisionTimeoutMs: Math.floor(
+      parsePosNum(repoCfg?.decisionTimeoutMs, DEFAULT_POLICY.decisionTimeoutMs, { min: 500, max: 30_000 }),
+    ),
     recallOnSessionStart:
       typeof repoCfg?.recallOnSessionStart === "boolean"
         ? repoCfg.recallOnSessionStart
@@ -489,6 +515,18 @@ export function loadPolicy(wsRoot, env = process.env) {
   policy.minSessions = Math.floor(parsePosNum(env.AGY_DREAM_MIN_SESSIONS, policy.minSessions, { min: 1 }));
   policy.minStops = Math.floor(parsePosNum(env.AGY_DREAM_MIN_STOPS, policy.minStops, { min: 1 }));
   policy.minCheckpoints = Math.floor(parsePosNum(env.AGY_DREAM_MIN_CHECKPOINTS, policy.minCheckpoints, { min: 1 }));
+  policy.decisionTriage = parseBoolEnv(env.AGY_DREAM_DECISION_TRIAGE, policy.decisionTriage);
+  if (typeof env.AGY_DREAM_DECISION_MODEL === "string" && env.AGY_DREAM_DECISION_MODEL.trim()) {
+    policy.decisionModel = env.AGY_DREAM_DECISION_MODEL.trim();
+  }
+  policy.decisionLearnThreshold = parsePosNum(env.AGY_DREAM_DECISION_LEARN_THRESHOLD, policy.decisionLearnThreshold, {
+    min: 0.05,
+    max: 0.98,
+  });
+  policy.decisionNegThreshold = parsePosNum(env.AGY_DREAM_DECISION_NEG_THRESHOLD, policy.decisionNegThreshold, {
+    min: 0.05,
+    max: 0.98,
+  });
 
   const memOverride = (env.AGY_DREAM_MEMORY || "").trim();
   if (memOverride) {

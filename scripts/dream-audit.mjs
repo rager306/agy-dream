@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { triageDeltaRecords } from "./dream-decision.mjs";
 import { compactSessionsJsonl, extractSessionDelta } from "./dream-extract.mjs";
 import {
   appendJsonlSafe,
@@ -529,6 +530,22 @@ export function renderMarkdownReport(digest) {
       lines.push(`- \`[${cites}]\`${meta} ${clean}`);
     }
   }
+  const durableLearnings = Array.isArray(digest.delta?.durableLearnings) ? digest.delta.durableLearnings : [];
+  if (durableLearnings.length > 0) {
+    const dt = digest.delta?.decisionTriage;
+    const summaryMeta =
+      dt && dt.status === "ok"
+        ? ` (${dt.model}, ${dt.itemsEvaluated} items, ${dt.latencyMs}ms, ~$${Number(dt.estimatedCostUsd || 0).toFixed(5)}, filtered ${dt.regexFalsePositivesFiltered || 0} regex FPs, promoted ${dt.constraintsPromoted || 0} constraints)`
+        : "";
+    lines.push("", `## High-Signal Learnings (Decision Triage)${summaryMeta}`, "");
+    for (const item of durableLearnings) {
+      const clean = String(item.content || "")
+        .replace(/\n+/g, " ")
+        .trim();
+      const pLearn = typeof item.pLearn === "number" ? item.pLearn.toFixed(2) : "?";
+      lines.push(`- \`[${item.citation || "?"}]\` (pLearn=${pLearn}, ${item.role || "user"}) ${clean}`);
+    }
+  }
   lines.push("");
   return lines.join("\n");
 }
@@ -572,6 +589,44 @@ function mergeDeltaRecords(existing, fresh, maxLines) {
     merged.push(rec);
   }
   return merged.length > maxLines ? merged.slice(-maxLines) : merged;
+}
+
+function summarizeNegativeConstraints(records) {
+  const negMap = new Map();
+  let checkpointCount = 0;
+  for (const rec of records) {
+    if (rec?.role === "checkpoint") checkpointCount += 1;
+    if (rec?.role === "negative_constraint" && typeof rec.content === "string") {
+      const clean = rec.content.trim();
+      const key = clean.toLowerCase().replace(/\s+/g, " ");
+      if (!key) continue;
+      const cite = rec.citation || "?";
+      const modelProb = typeof rec?.decision?.pNeg === "number" ? rec.decision.pNeg : null;
+      const prev = negMap.get(key);
+      if (prev) {
+        prev.seenCount += 1;
+        if (!prev.citations.includes(cite) && prev.citations.length < 5) {
+          prev.citations.push(cite);
+        }
+        const countConf = Math.min(0.9, Number((0.3 + prev.seenCount * 0.2).toFixed(1)));
+        prev.confidence = Math.max(prev.confidence, countConf, modelProb !== null ? Number(modelProb.toFixed(2)) : 0);
+      } else {
+        negMap.set(key, {
+          citation: cite,
+          citations: [cite],
+          content: clean,
+          seenCount: 1,
+          confidence: modelProb !== null ? Number(modelProb.toFixed(2)) : 0.5,
+        });
+      }
+    }
+  }
+  return {
+    checkpointCount,
+    negConstraints: [...negMap.values()]
+      .sort((a, b) => b.seenCount - a.seenCount || b.confidence - a.confidence)
+      .slice(0, 12),
+  };
 }
 
 /**
@@ -632,34 +687,7 @@ export function runDreamCycle({
     const tombstoneHashes = tombstoneRows.map((r) => r.hash).filter(Boolean);
     const audit = auditWorkspace(wsRoot, resolvedPolicy, { tombstoneHashes });
 
-    const negMap = new Map();
-    let checkpointCount = 0;
-    for (const rec of mergedDelta) {
-      if (rec?.role === "checkpoint") checkpointCount += 1;
-      if (rec?.role === "negative_constraint" && typeof rec.content === "string") {
-        const clean = rec.content.trim();
-        const key = clean.toLowerCase().replace(/\s+/g, " ");
-        if (!key) continue;
-        const cite = rec.citation || "?";
-        const prev = negMap.get(key);
-        if (prev) {
-          prev.seenCount += 1;
-          if (!prev.citations.includes(cite) && prev.citations.length < 5) {
-            prev.citations.push(cite);
-          }
-          prev.confidence = Math.min(0.9, Number((0.3 + prev.seenCount * 0.2).toFixed(1)));
-        } else {
-          negMap.set(key, {
-            citation: cite,
-            citations: [cite],
-            content: clean,
-            seenCount: 1,
-            confidence: 0.5,
-          });
-        }
-      }
-    }
-    const negConstraints = [...negMap.values()].sort((a, b) => b.seenCount - a.seenCount).slice(0, 12);
+    const { checkpointCount, negConstraints } = summarizeNegativeConstraints(mergedDelta);
 
     const ranAt = new Date(nowMs).toISOString();
     const digest = {
@@ -704,6 +732,89 @@ export function runDreamCycle({
       deltaRecords: mergedDelta.length,
     });
     compactJsonlTail(runsPath, resolvedPolicy.maxRunsRetained);
+
+    if (!skipLock) commitLock(lockPath, { nowMs });
+    return { status: "completed", digest };
+  } catch (err) {
+    if (!skipLock) rollbackLock(lockPath);
+    return { status: "error", error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Async wrapper around `runDreamCycle` used by CLI and detached `--worker`.
+ * Holds `.consolidate-lock` across the optional opt-in `gemini-decision-1`
+ * sleep triage pass and fails open cleanly to Tier-1 deterministic output.
+ */
+export async function runDreamCycleAsync({
+  wsRoot,
+  dataDir,
+  policy,
+  env = process.env,
+  nowMs = Date.now(),
+  lockOpts = {},
+  skipLock = false,
+  resetDelta = false,
+  fetchFn,
+}) {
+  const resolvedPolicy = policy || loadPolicy(wsRoot, env);
+  const resolvedDataDir = dataDir || resolveWorkspaceDataDir(wsRoot, env);
+  const lockPath = path.join(resolvedDataDir, ".consolidate-lock");
+
+  if (!skipLock) {
+    const lockRes = tryAcquireLock(lockPath, {
+      nowMs,
+      staleMs: resolvedPolicy.lockStaleMs,
+      ...lockOpts,
+    });
+    if (!lockRes.acquired) {
+      return { status: "skipped_locked", reason: lockRes.reason };
+    }
+  }
+
+  try {
+    const base = runDreamCycle({
+      wsRoot,
+      dataDir: resolvedDataDir,
+      policy: resolvedPolicy,
+      nowMs,
+      skipLock: true,
+      resetDelta,
+    });
+    if (base.status !== "completed") {
+      if (!skipLock) rollbackLock(lockPath);
+      return base;
+    }
+
+    const digest = base.digest;
+    if (resolvedPolicy.decisionTriage === true) {
+      const deltaPath = digest.paths.deltaPath;
+      const digestPath = digest.paths.digestPath;
+      const reportPath = digest.paths.reportPath;
+      const currentDelta = readJsonlSafe(deltaPath);
+      const triage = await triageDeltaRecords(currentDelta, {
+        env,
+        model: resolvedPolicy.decisionModel,
+        learnThreshold: resolvedPolicy.decisionLearnThreshold,
+        negThreshold: resolvedPolicy.decisionNegThreshold,
+        maxItems: resolvedPolicy.decisionMaxItems,
+        timeoutMs: resolvedPolicy.decisionTimeoutMs,
+        fetchFn,
+      });
+
+      digest.delta.decisionTriage = triage.telemetry;
+      if (triage.ok && triage.status === "ok") {
+        const { checkpointCount, negConstraints } = summarizeNegativeConstraints(triage.records);
+        digest.delta.checkpointCount = checkpointCount;
+        digest.delta.negativeConstraints = negConstraints;
+        digest.delta.durableLearnings = triage.durableLearnings;
+        const nextDeltaContent =
+          triage.records.map((r) => JSON.stringify(r)).join("\n") + (triage.records.length ? "\n" : "");
+        writeFileAtomic(deltaPath, nextDeltaContent);
+      }
+      writeFileAtomic(digestPath, `${JSON.stringify(digest, null, 2)}\n`);
+      writeFileAtomic(reportPath, renderMarkdownReport(digest));
+    }
 
     if (!skipLock) commitLock(lockPath, { nowMs });
     return { status: "completed", digest };
@@ -940,6 +1051,8 @@ export function applyChanges({
             newlyExtracted: 0,
             checkpointCount: 0,
             negativeConstraints: [],
+            durableLearnings: [],
+            decisionTriage: null,
           },
         };
         writeFileAtomic(digestPath, `${JSON.stringify(nextDigest, null, 2)}\n`);
@@ -1229,7 +1342,7 @@ const CLI_USAGE = [
   "Options: --workspace <dir> --data-dir <dir> --json --worker --reset-delta --allow-large-shrink --reason <str> --text <str> --id <cid> --format <fmt> --out <file>",
 ].join("\n");
 
-export function runCli(argv = process.argv.slice(2)) {
+export async function runCli(argv = process.argv.slice(2)) {
   try {
     const opts = parseCliArgs(argv);
     if (opts.help) {
@@ -1350,7 +1463,7 @@ export function runCli(argv = process.argv.slice(2)) {
     }
 
     // Default: audit (always acquires .consolidate-lock to prevent racing with detached worker)
-    const res = runDreamCycle({
+    const res = await runDreamCycleAsync({
       wsRoot: opts.workspace,
       dataDir,
       policy,
@@ -1378,5 +1491,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (err?.code === "EPIPE") process.exit(0);
     throw err;
   });
-  process.exitCode = runCli();
+  runCli().then((code) => {
+    process.exitCode = code;
+  });
 }
