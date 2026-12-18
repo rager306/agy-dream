@@ -403,6 +403,67 @@ test("v1.7.0 loads shared decision.json, flags docs/solutions contradictions, an
     });
     assert.equal(ompShared.enabled, true);
     assert.equal(ompShared.model, "gemini-decision-2");
+
+    // v1.7.1: apiKeyEnvFile fallback in decision.json resolves key without embedding secret in policy
+    const envFileDir = path.join(ompOnlyTmp, ".config", "env");
+    fs.mkdirSync(envFileDir, { recursive: true });
+    const secPath = path.join(envFileDir, "secrets.env");
+    fs.writeFileSync(secPath, 'export GEMINI_API_KEY="dream-file-secret"\n', { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(
+      path.join(ompAgentDir, "decision.json"),
+      JSON.stringify({
+        enabled: true,
+        model: "gemini-decision-2",
+        apiKeyEnv: "GEMINI_API_KEY",
+        apiKeyEnvFile: "~/.config/env/secrets.env",
+      }),
+      "utf8",
+    );
+    const filePolicy = loadPolicy(
+      ws,
+      { GEMINI_HOME: path.join(ompOnlyTmp, ".gemini"), PI_CODING_AGENT_DIR: ompAgentDir },
+      { homeDir: ompOnlyTmp },
+    );
+    assert.equal(filePolicy.decisionApiKeyEnvFile, secPath);
+    assert.equal(JSON.stringify(filePolicy).includes("dream-file-secret"), false);
+    let seenHeaderKey = "";
+    const fileTriage = await triageDeltaRecords(
+      [{ kind: "negative_constraint", role: "user", content: "Never commit real tokens" }],
+      {
+        env: { HOME: ompOnlyTmp },
+        apiKeyEnv: filePolicy.decisionApiKeyEnv,
+        apiKeyEnvFile: "~/.config/env/secrets.env",
+        fetchFn: async (_url, init) => {
+          seenHeaderKey = init.headers["x-goog-api-key"];
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  learn_d1: { type: "noul", noul: 0.9, confidence: 0.9 },
+                  neg_d1: { type: "noul", noul: 0.9, confidence: 0.9 },
+                },
+              }),
+          };
+        },
+      },
+    );
+    assert.equal(fileTriage.ok, true);
+    assert.equal(seenHeaderKey, "dream-file-secret");
+    assert.equal(fileTriage.durableLearnings.length, 1);
+
+    // Relative apiKeyEnvFile paths are rejected
+    fs.writeFileSync(
+      path.join(ompAgentDir, "decision.json"),
+      JSON.stringify({ enabled: true, apiKeyEnvFile: "./relative-secrets.env" }),
+      "utf8",
+    );
+    const badShared = loadSharedDecisionConfig({
+      env: { GEMINI_HOME: path.join(ompOnlyTmp, ".gemini"), PI_CODING_AGENT_DIR: ompAgentDir },
+      homeDir: ompOnlyTmp,
+    });
+    assert.equal(badShared.apiKeyEnvFile, null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

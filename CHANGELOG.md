@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.7.1] - 2026-12-18
+
+### Added
+- **Optional `apiKeyEnvFile` fallback in shared `decision.json` (`scripts/dream-lib.mjs`, `scripts/dream-decision.mjs`, `scripts/dream-audit.mjs`, `scripts/dream-hook.mjs`):** `loadSharedDecisionConfig()` and `resolveApiKey()` now honor an optional `"apiKeyEnvFile"` path (absolute or `~/...`, never repo-local or relative, safe no-eval parser) when `env[apiKeyEnv]` is unset in long-lived Herdr/IDE daemons, while keeping resolved `policy` objects completely secret-free.
+
 ## [1.7.0] - 2026-12-18
 
 ### Added

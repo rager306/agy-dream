@@ -4,7 +4,8 @@
 // Runs ONLY when explicitly opted in (`~/.gemini/config/decision.json`,
 // `.agents/dream.json`, or `AGY_DREAM_DECISION_TRIAGE=on`) and API key env is present.
 // Redacts secrets defensively before any network I/O and always fails open.
-import { redactSecrets } from "./dream-lib.mjs";
+import os from "node:os";
+import { readEnvVarFromFile, redactSecrets } from "./dream-lib.mjs";
 
 export const DEFAULT_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
 export const DEFAULT_DECISION_MODEL = "gemini-decision-2";
@@ -67,7 +68,13 @@ function resolveApiKey(opts = {}) {
   const env = opts.env ?? process.env;
   const envName =
     typeof opts.apiKeyEnv === "string" && opts.apiKeyEnv.trim() ? opts.apiKeyEnv.trim() : "GEMINI_API_KEY";
-  return String(env?.[envName] ?? "").trim();
+  const fromEnv = String(env?.[envName] ?? "").trim();
+  if (fromEnv) return fromEnv;
+  if (typeof opts.apiKeyEnvFile === "string" && opts.apiKeyEnvFile.trim()) {
+    const homeDir = opts.homeDir ?? (env?.HOME || env?.USERPROFILE || os.homedir());
+    return readEnvVarFromFile(opts.apiKeyEnvFile, envName, homeDir).value;
+  }
+  return "";
 }
 
 async function postDecisions({ baseUrl, apiKey, model, input, questions, timeoutMs, fetchFn }) {

@@ -589,6 +589,7 @@ export async function collectSessionRecallAsync(wsRoot, policy, opts = {}) {
   const rerank = await rerankSessionRecallCandidates(allNotes, dirtyPaths, {
     env: opts.env ?? process.env,
     apiKeyEnv: policy.decisionApiKeyEnv,
+    apiKeyEnvFile: policy.decisionApiKeyEnvFile,
     model: policy.decisionModel,
     timeoutMs: boundedTimeoutMs,
     fetchFn: opts.fetchFn,

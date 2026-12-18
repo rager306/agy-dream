@@ -836,6 +836,7 @@ export async function runDreamCycleAsync({
       const triage = await triageDeltaRecords(currentDelta, {
         env,
         apiKeyEnv: resolvedPolicy.decisionApiKeyEnv,
+        apiKeyEnvFile: resolvedPolicy.decisionApiKeyEnvFile,
         model: resolvedPolicy.decisionModel,
         learnThreshold: resolvedPolicy.decisionLearnThreshold,
         negThreshold: resolvedPolicy.decisionNegThreshold,
@@ -865,6 +866,7 @@ export async function runDreamCycleAsync({
             const contra = await checkSolutionContradictions(triage.durableLearnings, existingNotes, {
               env,
               apiKeyEnv: resolvedPolicy.decisionApiKeyEnv,
+              apiKeyEnvFile: resolvedPolicy.decisionApiKeyEnvFile,
               model: resolvedPolicy.decisionModel,
               timeoutMs: resolvedPolicy.decisionTimeoutMs,
               fetchFn,
