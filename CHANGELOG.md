@@ -2,6 +2,14 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.7.0] - 2026-12-18
+
+### Added
+- **Shared `~/.gemini/config/decision.json` config loader (`scripts/dream-lib.mjs`):** `loadPolicy()` now reads non-secret Decision API settings from `~/.gemini/config/decision.json` (with `~/.omp/agent/decision.json` fallback) so CLI, Hub, and detached workers share opt-in `decisionTriage`, `model`, `apiKeyEnv`, and thresholds without shell-rc drift (refuses literal `apiKey` fields in JSON).
+- **4-question batched `gemini-decision-2` sleep triage (`scripts/dream-decision.mjs`):** Switched default model to `gemini-decision-2` and expanded single-prefill triage from 2 `noul` checks to 4 typed questions per item (`learn` `noul`, `neg` `noul`, `tier` `choice` routing into `none|solution_doc|agent_rule|negative_constraint`, and spread-aware `salience` `score`), surfacing tier + salience in `dream-digest.json` and `dream-report.md`.
+- **Pairwise solution contradiction/supersession check (`checkSolutionContradictions`):** Runs an opt-in `gemini-decision-2` batch inside the detached worker comparing new durable learnings against lexically overlapping `docs/solutions/*.md` notes and surfacing flagged conflicts/supersessions in `dream-report.md` (`AGY_DREAM_DECISION_CONTRADICTION=0` to disable).
+- **Opt-in `SessionStart` semantic recall re-ranker (`AGY_DREAM_RECALL_RERANK=on` / `dreamTriage.recallRerank`):** Ranks `docs/solutions/` and `docs/adr/` candidates against dirty git paths via `gemini-decision-2` within a strict `1.5s` budget, failing open to deterministic path-matched recall on error or timeout.
+
 ## [1.6.0] - 2026-12-11
 
 ### Added

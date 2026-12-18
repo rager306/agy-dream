@@ -52,8 +52,10 @@ agy plugin install https://github.com/rager306/agy-dream
 | `AGY_DREAM_MIN_SESSIONS` | `5` | Minimum distinct new workspace sessions required for the multi-session trigger |
 | `AGY_DREAM_MIN_STOPS` | `30` | New `Stop` turns since last consolidation that trigger background audit (even inside a single long session) |
 | `AGY_DREAM_MIN_CHECKPOINTS` | `2` | New compaction `CHECKPOINT` events since last consolidation that trigger background audit |
-| `AGY_DREAM_DECISION_TRIAGE` | `0` (`off`) | Opt-in: set to `1` / `on` / `true` (requires `GEMINI_API_KEY`) to run 1 batched `gemini-decision-1` sleep triage pass over redacted delta records inside the detached worker (fails open on error) |
-| `AGY_DREAM_DECISION_MODEL` | `gemini-decision-1` | Override Google Decisions API model for sleep triage |
+| `AGY_DREAM_DECISION_TRIAGE` | `0` (`off`) | Opt-in: set to `1` / `on` / `true` (or configure `~/.gemini/config/decision.json`, requires `GEMINI_API_KEY`) to run 1 batched 4-question `gemini-decision-2` sleep triage pass (`learn`, `neg`, `tier`, `salience`) + pairwise `docs/solutions/` contradiction check inside the detached worker (fails open on error) |
+| `AGY_DREAM_DECISION_MODEL` | `gemini-decision-2` | Override Google Decisions API model for sleep triage and semantic recall |
+| `AGY_DREAM_DECISION_CONTRADICTION` | `1` | Set to `0` to disable pairwise `docs/solutions/` contradiction/supersession check during Decision 2 sleep triage |
+| `AGY_DREAM_RECALL_RERANK` | `0` (`off`) | Opt-in: set to `1` / `on` (or `dreamTriage.recallRerank: true` in `decision.json`) to semantically re-rank `SessionStart` recall candidates via `gemini-decision-2` (`<= 1.5s` timeout, fails open) |
 | `AGY_DREAM_DECISION_LEARN_THRESHOLD` | `0.6` | Minimum `noul` probability for a record to surface under `High-Signal Learnings` |
 | `AGY_DREAM_DECISION_NEG_THRESHOLD` | `0.5` | Minimum `noul` probability to confirm/promote a `negative_constraint` |
 | `AGY_DREAM_MEMORY` | `MEMORY.md`, `.agents/memory`, `docs/solutions` | Custom mutable target path(s), separated by OS path delimiter |

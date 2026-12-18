@@ -72,11 +72,15 @@ export const DEFAULT_POLICY = Object.freeze({
   extractCheckpoints: true,
   extractNegativeConstraints: true,
   decisionTriage: false,
-  decisionModel: "gemini-decision-1",
+  decisionModel: "gemini-decision-2",
+  decisionApiKeyEnv: "GEMINI_API_KEY",
   decisionLearnThreshold: 0.6,
   decisionNegThreshold: 0.5,
   decisionMaxItems: 40,
   decisionTimeoutMs: 8_000,
+  decisionContradictionCheck: true,
+  decisionRecallRerank: false,
+  decisionRecallTimeoutMs: 1_500,
   recallOnSessionStart: true,
   recallMaxItems: 3,
   recallMaxBytes: 600,
@@ -437,8 +441,66 @@ function sanitizeTargets(rawTargets, fallbackTargets) {
   return clean.length > 0 ? ensureProtectedAuditOnly(clean) : fallbackTargets.map((t) => ({ ...t }));
 }
 
-export function loadPolicy(wsRoot, env = process.env) {
+const VALID_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/**
+ * Load non-secret shared Decision API config from `~/.gemini/config/decision.json`
+ * (falling back to `~/.omp/agent/decision.json`). Refuses literal `apiKey` fields
+ * in config files; secrets are read exclusively from `env[apiKeyEnv]`.
+ */
+export function loadSharedDecisionConfig(opts = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
+  const geminiRoot = (env.GEMINI_HOME || "").trim() ? path.resolve(env.GEMINI_HOME.trim()) : path.join(home, ".gemini");
+  const ompAgentDir =
+    (env.PI_CODING_AGENT_DIR || "").trim() ||
+    ((env.PI_CONFIG_DIR || "").trim()
+      ? path.join(env.PI_CONFIG_DIR.trim(), "agent")
+      : path.join(home, ".omp", "agent"));
+
+  const geminiPath = path.join(geminiRoot, "config", "decision.json");
+  const ompPath = path.join(path.resolve(ompAgentDir), "decision.json");
+  let sourcePath = null;
+  let raw = readJsonFileSafe(geminiPath);
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    sourcePath = geminiPath;
+  } else {
+    raw = readJsonFileSafe(ompPath);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      sourcePath = ompPath;
+    } else {
+      raw = null;
+    }
+  }
+
+  const rawEnvName = typeof raw?.apiKeyEnv === "string" ? raw.apiKeyEnv.trim() : "";
+  const apiKeyEnv = VALID_ENV_NAME_RE.test(rawEnvName) ? rawEnvName : DEFAULT_POLICY.decisionApiKeyEnv;
+  const dreamSub = raw?.dreamTriage && typeof raw.dreamTriage === "object" ? raw.dreamTriage : {};
+  const enabled =
+    typeof dreamSub.enabled === "boolean"
+      ? dreamSub.enabled
+      : typeof raw?.enabled === "boolean"
+        ? raw.enabled
+        : undefined;
+
+  return {
+    sourcePath,
+    enabled,
+    model: typeof raw?.model === "string" && raw.model.trim() ? raw.model.trim() : "",
+    apiKeyEnv,
+    timeoutMs: parsePosNum(dreamSub.timeoutMs ?? raw?.timeoutMs, null, { min: 500, max: 30_000 }),
+    learnThreshold: parsePosNum(dreamSub.learnThreshold, null, { min: 0.05, max: 0.98 }),
+    negThreshold: parsePosNum(dreamSub.negThreshold, null, { min: 0.05, max: 0.98 }),
+    maxItems: dreamSub.maxItems != null ? Math.floor(parsePosNum(dreamSub.maxItems, 40, { min: 1, max: 200 })) : null,
+    contradictionCheck: typeof dreamSub.contradictionCheck === "boolean" ? dreamSub.contradictionCheck : undefined,
+    recallRerank: typeof dreamSub.recallRerank === "boolean" ? dreamSub.recallRerank : undefined,
+    recallTimeoutMs: parsePosNum(dreamSub.recallTimeoutMs, null, { min: 300, max: 2_500 }),
+  };
+}
+
+export function loadPolicy(wsRoot, env = process.env, opts = {}) {
   const repoCfg = wsRoot ? readJsonFileSafe(path.join(wsRoot, ".agents", "dream.json")) : null;
+  const sharedDecision = loadSharedDecisionConfig({ env, homeDir: opts.homeDir });
   const policy = {
     auto: typeof repoCfg?.auto === "boolean" ? repoCfg.auto : DEFAULT_POLICY.auto,
     minHours: parsePosNum(repoCfg?.minHours, DEFAULT_POLICY.minHours, { min: 0.01 }),
@@ -469,24 +531,62 @@ export function loadPolicy(wsRoot, env = process.env) {
         ? repoCfg.extractNegativeConstraints
         : DEFAULT_POLICY.extractNegativeConstraints,
     decisionTriage:
-      typeof repoCfg?.decisionTriage === "boolean" ? repoCfg.decisionTriage : DEFAULT_POLICY.decisionTriage,
+      typeof repoCfg?.decisionTriage === "boolean"
+        ? repoCfg.decisionTriage
+        : typeof sharedDecision.enabled === "boolean"
+          ? sharedDecision.enabled
+          : DEFAULT_POLICY.decisionTriage,
     decisionModel:
       typeof repoCfg?.decisionModel === "string" && repoCfg.decisionModel.trim()
         ? repoCfg.decisionModel.trim()
-        : DEFAULT_POLICY.decisionModel,
-    decisionLearnThreshold: parsePosNum(repoCfg?.decisionLearnThreshold, DEFAULT_POLICY.decisionLearnThreshold, {
-      min: 0.05,
-      max: 0.98,
-    }),
-    decisionNegThreshold: parsePosNum(repoCfg?.decisionNegThreshold, DEFAULT_POLICY.decisionNegThreshold, {
-      min: 0.05,
-      max: 0.98,
-    }),
+        : sharedDecision.model || DEFAULT_POLICY.decisionModel,
+    decisionApiKeyEnv: sharedDecision.apiKeyEnv,
+    decisionLearnThreshold: parsePosNum(
+      repoCfg?.decisionLearnThreshold,
+      sharedDecision.learnThreshold ?? DEFAULT_POLICY.decisionLearnThreshold,
+      {
+        min: 0.05,
+        max: 0.98,
+      },
+    ),
+    decisionNegThreshold: parsePosNum(
+      repoCfg?.decisionNegThreshold,
+      sharedDecision.negThreshold ?? DEFAULT_POLICY.decisionNegThreshold,
+      {
+        min: 0.05,
+        max: 0.98,
+      },
+    ),
     decisionMaxItems: Math.floor(
-      parsePosNum(repoCfg?.decisionMaxItems, DEFAULT_POLICY.decisionMaxItems, { min: 1, max: 200 }),
+      parsePosNum(repoCfg?.decisionMaxItems, sharedDecision.maxItems ?? DEFAULT_POLICY.decisionMaxItems, {
+        min: 1,
+        max: 200,
+      }),
     ),
     decisionTimeoutMs: Math.floor(
-      parsePosNum(repoCfg?.decisionTimeoutMs, DEFAULT_POLICY.decisionTimeoutMs, { min: 500, max: 30_000 }),
+      parsePosNum(repoCfg?.decisionTimeoutMs, sharedDecision.timeoutMs ?? DEFAULT_POLICY.decisionTimeoutMs, {
+        min: 500,
+        max: 30_000,
+      }),
+    ),
+    decisionContradictionCheck:
+      typeof repoCfg?.decisionContradictionCheck === "boolean"
+        ? repoCfg.decisionContradictionCheck
+        : typeof sharedDecision.contradictionCheck === "boolean"
+          ? sharedDecision.contradictionCheck
+          : DEFAULT_POLICY.decisionContradictionCheck,
+    decisionRecallRerank:
+      typeof repoCfg?.decisionRecallRerank === "boolean"
+        ? repoCfg.decisionRecallRerank
+        : typeof sharedDecision.recallRerank === "boolean"
+          ? sharedDecision.recallRerank
+          : DEFAULT_POLICY.decisionRecallRerank,
+    decisionRecallTimeoutMs: Math.floor(
+      parsePosNum(
+        repoCfg?.decisionRecallTimeoutMs,
+        sharedDecision.recallTimeoutMs ?? DEFAULT_POLICY.decisionRecallTimeoutMs,
+        { min: 300, max: 2_500 },
+      ),
     ),
     recallOnSessionStart:
       typeof repoCfg?.recallOnSessionStart === "boolean"
@@ -516,8 +616,16 @@ export function loadPolicy(wsRoot, env = process.env) {
   policy.minStops = Math.floor(parsePosNum(env.AGY_DREAM_MIN_STOPS, policy.minStops, { min: 1 }));
   policy.minCheckpoints = Math.floor(parsePosNum(env.AGY_DREAM_MIN_CHECKPOINTS, policy.minCheckpoints, { min: 1 }));
   policy.decisionTriage = parseBoolEnv(env.AGY_DREAM_DECISION_TRIAGE, policy.decisionTriage);
-  if (typeof env.AGY_DREAM_DECISION_MODEL === "string" && env.AGY_DREAM_DECISION_MODEL.trim()) {
-    policy.decisionModel = env.AGY_DREAM_DECISION_MODEL.trim();
+  policy.decisionContradictionCheck = parseBoolEnv(
+    env.AGY_DREAM_DECISION_CONTRADICTION,
+    policy.decisionContradictionCheck,
+  );
+  policy.decisionRecallRerank = parseBoolEnv(env.AGY_DREAM_RECALL_RERANK, policy.decisionRecallRerank);
+  const envModel = String(
+    env.AGY_DREAM_DECISION_MODEL || env.AGY_DECISION_MODEL || env.GEMINI_DECISION_MODEL || "",
+  ).trim();
+  if (envModel) {
+    policy.decisionModel = envModel;
   }
   policy.decisionLearnThreshold = parsePosNum(env.AGY_DREAM_DECISION_LEARN_THRESHOLD, policy.decisionLearnThreshold, {
     min: 0.05,

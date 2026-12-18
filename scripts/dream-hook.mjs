@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { rerankSessionRecallCandidates } from "./dream-decision.mjs";
 import { compactSessionsJsonl } from "./dream-extract.mjs";
 import {
   appendJsonlSafe,
@@ -437,12 +438,22 @@ function parseNoteMeta(raw, filePath, isAdr = false) {
   return { title: heading, module: "", pathGlobs: [], tags: slugTokens };
 }
 
-/**
- * Zero-MCP path-matched SessionStart recall over verified `docs/solutions/*.md`
- * and `docs/adr/*.md` matching currently dirty git files (bounded by bytes, items, and time budget).
- */
-export function collectSessionRecall(wsRoot, policy, opts = {}) {
-  if (!policy?.recallOnSessionStart) return "";
+function formatRecallOutput(matches, maxBytes) {
+  if (matches.length === 0) return "";
+  const prefix = `[Dream Recall agy-dream@${PLUGIN_VERSION} — evidence only, verify against live files] Relevant notes: `;
+  let out = prefix;
+  let added = 0;
+  for (const item of matches) {
+    const sep = added === 0 ? "" : "; ";
+    if (Buffer.byteLength(`${out}${sep}${item}`, "utf8") > maxBytes) continue;
+    out += `${sep}${item}`;
+    added += 1;
+  }
+  return added > 0 ? out : "";
+}
+
+function collectRecallCandidates(wsRoot, policy, opts = {}) {
+  if (!policy?.recallOnSessionStart) return { dirtyPaths: [], matched: [], allNotes: [] };
   const ceDocsRoot = resolveCeDocsRoot(wsRoot);
   const solutionDirs = [path.join(wsRoot, "docs", "solutions")];
   const adrDirs = [path.join(wsRoot, "docs", "adr")];
@@ -454,11 +465,13 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
   }
   const existingSolutionDirs = solutionDirs.filter((d) => fs.existsSync(d));
   const existingAdrDirs = adrDirs.filter((d) => fs.existsSync(d));
-  if (existingSolutionDirs.length === 0 && existingAdrDirs.length === 0) return "";
+  if (existingSolutionDirs.length === 0 && existingAdrDirs.length === 0) {
+    return { dirtyPaths: [], matched: [], allNotes: [] };
+  }
 
   const deadline = Date.now() + (opts.budgetMs ?? RECALL_SCAN_BUDGET_MS);
   const dirtyPaths = Array.isArray(opts.dirtyPaths) ? opts.dirtyPaths : getDirtyPaths(wsRoot, deadline - Date.now());
-  if (dirtyPaths.length === 0) return "";
+  if (dirtyPaths.length === 0) return { dirtyPaths: [], matched: [], allNotes: [] };
 
   const candidates = [];
   const seenFiles = new Set();
@@ -478,18 +491,19 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
       candidates.push({ file: f, isAdr: true });
     }
   }
-  if (candidates.length === 0) return "";
+  if (candidates.length === 0) return { dirtyPaths, matched: [], allNotes: [] };
 
   const selfSkipPrefixes = [...existingSolutionDirs, ...existingAdrDirs].map(
     (d) => `${path.relative(wsRoot, d).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`,
   );
 
   const maxItems = policy.recallMaxItems ?? 3;
-  const maxBytes = policy.recallMaxBytes ?? 600;
-  const matches = [];
+  const matched = [];
+  const matchedNotes = [];
+  const otherNotes = [];
 
   for (const { file: absFile, isAdr } of candidates) {
-    if (matches.length >= maxItems || Date.now() > deadline) break;
+    if (Date.now() > deadline) break;
     if (isLikelyBinaryFile(absFile)) continue;
     let raw;
     try {
@@ -520,21 +534,121 @@ export function collectSessionRecall(wsRoot, policy, opts = {}) {
         break;
       }
     }
-    if (!matchedBy) continue;
-    matches.push(`${relSol} ("${meta.title.slice(0, 72)}" — matches ${matchedBy})`);
+
+    const buildNoteSummary = () => {
+      const body = raw
+        .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      return { relPath: relSol, title: meta.title, tags: meta.tags, summary: body.slice(0, 180) };
+    };
+
+    if (matchedBy) {
+      if (matched.length < maxItems) {
+        matched.push(`${relSol} ("${meta.title.slice(0, 72)}" — matches ${matchedBy})`);
+      }
+      if (matchedNotes.length < 12) matchedNotes.push(buildNoteSummary());
+    } else if (otherNotes.length < 12) {
+      otherNotes.push(buildNoteSummary());
+    }
   }
 
-  if (matches.length === 0) return "";
-  const prefix = `[Dream Recall agy-dream@${PLUGIN_VERSION} — evidence only, verify against live files] Relevant notes: `;
-  let out = prefix;
-  let added = 0;
-  for (const item of matches) {
-    const sep = added === 0 ? "" : "; ";
-    if (Buffer.byteLength(`${out}${sep}${item}`, "utf8") > maxBytes) continue;
-    out += `${sep}${item}`;
-    added += 1;
+  const nonSelfDirty = dirtyPaths.filter((dp) => {
+    const normDpLower = dp.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    return !selfSkipPrefixes.some((pfx) => normDpLower.startsWith(pfx));
+  });
+  const allNotes = [...matchedNotes, ...otherNotes].slice(0, 12);
+
+  return { dirtyPaths: nonSelfDirty, matched, allNotes };
+}
+
+/**
+ * Zero-MCP path-matched SessionStart recall over verified `docs/solutions/*.md`
+ * and `docs/adr/*.md` matching currently dirty git files (bounded by bytes, items, and time budget).
+ */
+export function collectSessionRecall(wsRoot, policy, opts = {}) {
+  const { matched } = collectRecallCandidates(wsRoot, policy, opts);
+  return formatRecallOutput(matched, policy?.recallMaxBytes ?? 600);
+}
+
+/**
+ * Opt-in async SessionStart recall with `gemini-decision-2` semantic re-ranking
+ * (`AGY_DREAM_RECALL_RERANK=on` or `decision.json` `dreamTriage.recallRerank: true`).
+ * Always fails open to deterministic path-matched recall within hook headroom.
+ */
+export async function collectSessionRecallAsync(wsRoot, policy, opts = {}) {
+  const scanStartedAt = Date.now();
+  const { dirtyPaths, matched, allNotes } = collectRecallCandidates(wsRoot, policy, opts);
+  const scanElapsedMs = Date.now() - scanStartedAt;
+  const maxBytes = policy?.recallMaxBytes ?? 600;
+  const maxItems = policy?.recallMaxItems ?? 3;
+  if (!policy?.decisionRecallRerank || allNotes.length === 0 || dirtyPaths.length === 0) {
+    return formatRecallOutput(matched, maxBytes);
   }
-  return added > 0 ? out : "";
+  const boundedTimeoutMs = Math.min(policy.decisionRecallTimeoutMs ?? 1_500, Math.max(300, 3_000 - scanElapsedMs));
+  const rerank = await rerankSessionRecallCandidates(allNotes, dirtyPaths, {
+    env: opts.env ?? process.env,
+    apiKeyEnv: policy.decisionApiKeyEnv,
+    model: policy.decisionModel,
+    timeoutMs: boundedTimeoutMs,
+    fetchFn: opts.fetchFn,
+  });
+  if (!rerank.ok || !Array.isArray(rerank.ranked) || rerank.ranked.length === 0) {
+    return formatRecallOutput(matched, maxBytes);
+  }
+  const semanticLines = rerank.ranked
+    .slice(0, maxItems)
+    .map((n) => `${n.relPath} ("${n.title.slice(0, 72)}" — semantic p=${n.pRelevant.toFixed(2)})`);
+  return formatRecallOutput(semanticLines, maxBytes);
+}
+
+function buildSessionStartOutcome(digestPath, digest, policy, recallLine) {
+  const hasUnreadDigest = Boolean(digest && digest.surfaced !== true);
+  const findingsCount = Array.isArray(digest?.findings) ? digest.findings.length : 0;
+  const newSessions = Number(digest?.delta?.sessionsWithNewSteps) || 0;
+  const checkpointCount = Number(digest?.delta?.checkpointCount) || 0;
+  const negCount = Array.isArray(digest?.delta?.negativeConstraints) ? digest.delta.negativeConstraints.length : 0;
+  const digestActionable =
+    hasUnreadDigest &&
+    (findingsCount > 0 ||
+      newSessions >= policy.minSessions ||
+      checkpointCount >= policy.minCheckpoints ||
+      negCount > 0);
+
+  if (!digestActionable) {
+    if (recallLine) {
+      return {
+        action: "recalled",
+        output: {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: recallLine,
+              },
+            },
+          ],
+        },
+      };
+    }
+    const skipReason = !digest ? "no_digest" : digest.surfaced === true ? "already_surfaced" : "zero_signal";
+    return { action: "skip", reason: skipReason, output: {} };
+  }
+
+  writeFileAtomic(digestPath, `${JSON.stringify({ ...digest, surfaced: true }, null, 2)}\n`);
+  const digestLine = formatSummaryLine(digest);
+  const message = recallLine ? `${digestLine}\n${recallLine}` : digestLine;
+  return {
+    action: "surfaced",
+    output: {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: message,
+          },
+        },
+      ],
+    },
+  };
 }
 
 /**
@@ -557,54 +671,30 @@ export function handleSessionStart(payload, opts = {}) {
     const dataDir = opts.dataDir ?? resolveWorkspaceDataDir(wsRoot, env);
     const digestPath = path.join(dataDir, "dream-digest.json");
     const digest = readJsonFileSafe(digestPath);
-
     const recallLine = collectSessionRecall(wsRoot, policy, opts);
-    const hasUnreadDigest = Boolean(digest && digest.surfaced !== true);
-    const findingsCount = Array.isArray(digest?.findings) ? digest.findings.length : 0;
-    const newSessions = Number(digest?.delta?.sessionsWithNewSteps) || 0;
-    const checkpointCount = Number(digest?.delta?.checkpointCount) || 0;
-    const negCount = Array.isArray(digest?.delta?.negativeConstraints) ? digest.delta.negativeConstraints.length : 0;
-    const digestActionable =
-      hasUnreadDigest &&
-      (findingsCount > 0 ||
-        newSessions >= policy.minSessions ||
-        checkpointCount >= policy.minCheckpoints ||
-        negCount > 0);
+    return buildSessionStartOutcome(digestPath, digest, policy, recallLine);
+  } catch {
+    return { action: "error", output: {} };
+  }
+}
 
-    if (!digestActionable) {
-      if (recallLine) {
-        return {
-          action: "recalled",
-          output: {
-            injectSteps: [
-              {
-                systemMessage: {
-                  systemMessage: recallLine,
-                },
-              },
-            ],
-          },
-        };
-      }
-      const skipReason = !digest ? "no_digest" : digest.surfaced === true ? "already_surfaced" : "zero_signal";
-      return { action: "skip", reason: skipReason, output: {} };
+export async function handleSessionStartAsync(payload, opts = {}) {
+  try {
+    if (isSubagentPayload(payload)) {
+      return { action: "skip", reason: "subagent", output: {} };
+    }
+    const wsRoot = resolveWorkspaceRoot(payload);
+    if (!wsRoot) {
+      return { action: "skip", reason: "no_workspace", output: {} };
     }
 
-    writeFileAtomic(digestPath, `${JSON.stringify({ ...digest, surfaced: true }, null, 2)}\n`);
-    const digestLine = formatSummaryLine(digest);
-    const message = recallLine ? `${digestLine}\n${recallLine}` : digestLine;
-    return {
-      action: "surfaced",
-      output: {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: message,
-            },
-          },
-        ],
-      },
-    };
+    const env = opts.env ?? process.env;
+    const policy = opts.policy ?? loadPolicy(wsRoot, env);
+    const dataDir = opts.dataDir ?? resolveWorkspaceDataDir(wsRoot, env);
+    const digestPath = path.join(dataDir, "dream-digest.json");
+    const digest = readJsonFileSafe(digestPath);
+    const recallLine = await collectSessionRecallAsync(wsRoot, policy, { ...opts, env });
+    return buildSessionStartOutcome(digestPath, digest, policy, recallLine);
   } catch {
     return { action: "error", output: {} };
   }
@@ -693,10 +783,10 @@ async function readStdinPayloadAsync() {
 }
 
 export async function runCli(mode = process.argv[2] || "session-start") {
-  const stopWatchdog = installHookWatchdog(2_800);
+  const stopWatchdog = installHookWatchdog(mode === "stop" ? 2_800 : 4_200);
   try {
     const payload = await readStdinPayloadAsync();
-    const res = mode === "stop" ? handleStop(payload) : handleSessionStart(payload);
+    const res = mode === "stop" ? handleStop(payload) : await handleSessionStartAsync(payload);
     process.stdout.write(JSON.stringify(res?.output ?? {}));
   } catch {
     process.stdout.write("{}");

@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { triageDeltaRecords } from "./dream-decision.mjs";
+import { checkSolutionContradictions, triageDeltaRecords } from "./dream-decision.mjs";
 import { compactSessionsJsonl, extractSessionDelta } from "./dream-extract.mjs";
 import {
   appendJsonlSafe,
@@ -543,7 +543,20 @@ export function renderMarkdownReport(digest) {
         .replace(/\n+/g, " ")
         .trim();
       const pLearn = typeof item.pLearn === "number" ? item.pLearn.toFixed(2) : "?";
-      lines.push(`- \`[${item.citation || "?"}]\` (pLearn=${pLearn}, ${item.role || "user"}) ${clean}`);
+      const tierStr = item.tier ? `, tier=${item.tier}` : "";
+      const salStr = typeof item.salience === "number" ? `, salience=${item.salience.toFixed(2)}` : "";
+      lines.push(
+        `- \`[${item.citation || "?"}]\` (pLearn=${pLearn}${tierStr}${salStr}, ${item.role || "user"}) ${clean}`,
+      );
+    }
+  }
+  const contradictions = Array.isArray(digest.delta?.contradictions) ? digest.delta.contradictions : [];
+  if (contradictions.length > 0) {
+    lines.push("", "## Potential Contradictions / Supersessions (Decision 2)", "");
+    for (const c of contradictions) {
+      lines.push(
+        `- **${c.kind || "contradiction"}** \`[${c.learningCitation || "?"}]\` vs \`${c.notePath}\` (contra=${Number(c.pContradict || 0).toFixed(2)}, super=${Number(c.pSupersede || 0).toFixed(2)}): ${c.learningSnippet}`,
+      );
     }
   }
   lines.push("");
@@ -741,10 +754,38 @@ export function runDreamCycle({
   }
 }
 
+function collectExistingSolutionSummaries(wsRoot, policy) {
+  const files = collectTargetFiles(wsRoot, policy).filter(
+    (f) =>
+      f.relPath.startsWith("docs/solutions/") &&
+      f.relPath.endsWith(".md") &&
+      !["README.MD", "MEMORY.MD"].includes(path.basename(f.relPath).toUpperCase()),
+  );
+  const out = [];
+  for (const f of files.slice(0, 16)) {
+    try {
+      const raw = stripBom(fs.readFileSync(f.absPath, "utf8"));
+      const fm = parseFrontmatter(raw);
+      const body = raw
+        .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      out.push({
+        relPath: f.relPath,
+        title: fm?.title || path.basename(f.relPath, ".md"),
+        summary: body.slice(0, 320),
+      });
+    } catch {
+      // ignore unreadable note
+    }
+  }
+  return out;
+}
+
 /**
  * Async wrapper around `runDreamCycle` used by CLI and detached `--worker`.
- * Holds `.consolidate-lock` across the optional opt-in `gemini-decision-1`
- * sleep triage pass and fails open cleanly to Tier-1 deterministic output.
+ * Holds `.consolidate-lock` across the optional opt-in `gemini-decision-2`
+ * sleep triage & solution-contradiction passes and fails open cleanly.
  */
 export async function runDreamCycleAsync({
   wsRoot,
@@ -794,6 +835,7 @@ export async function runDreamCycleAsync({
       const currentDelta = readJsonlSafe(deltaPath);
       const triage = await triageDeltaRecords(currentDelta, {
         env,
+        apiKeyEnv: resolvedPolicy.decisionApiKeyEnv,
         model: resolvedPolicy.decisionModel,
         learnThreshold: resolvedPolicy.decisionLearnThreshold,
         negThreshold: resolvedPolicy.decisionNegThreshold,
@@ -811,6 +853,28 @@ export async function runDreamCycleAsync({
         const nextDeltaContent =
           triage.records.map((r) => JSON.stringify(r)).join("\n") + (triage.records.length ? "\n" : "");
         writeFileAtomic(deltaPath, nextDeltaContent);
+
+        if (
+          triage.telemetry?.status === "ok" &&
+          resolvedPolicy.decisionContradictionCheck !== false &&
+          Array.isArray(triage.durableLearnings) &&
+          triage.durableLearnings.length > 0
+        ) {
+          const existingNotes = collectExistingSolutionSummaries(wsRoot, resolvedPolicy);
+          if (existingNotes.length > 0) {
+            const contra = await checkSolutionContradictions(triage.durableLearnings, existingNotes, {
+              env,
+              apiKeyEnv: resolvedPolicy.decisionApiKeyEnv,
+              model: resolvedPolicy.decisionModel,
+              timeoutMs: resolvedPolicy.decisionTimeoutMs,
+              fetchFn,
+            });
+            digest.delta.contradictionTelemetry = contra.telemetry;
+            if (contra.ok && contra.contradictions.length > 0) {
+              digest.delta.contradictions = contra.contradictions;
+            }
+          }
+        }
       }
       writeFileAtomic(digestPath, `${JSON.stringify(digest, null, 2)}\n`);
       writeFileAtomic(reportPath, renderMarkdownReport(digest));
@@ -1053,6 +1117,8 @@ export function applyChanges({
             negativeConstraints: [],
             durableLearnings: [],
             decisionTriage: null,
+            contradictions: [],
+            contradictionTelemetry: null,
           },
         };
         writeFileAtomic(digestPath, `${JSON.stringify(nextDigest, null, 2)}\n`);
