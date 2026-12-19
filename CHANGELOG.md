@@ -2,6 +2,13 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.9.0] - 2026-12-19
+
+### Added
+- **Budgeted `SessionStart` recall card packing (`packRecallEntries` in `scripts/dream-hook.mjs`):** Packs matching `docs/solutions` and `docs/adr` notes cleanly within `recallMaxBytes` and appends an accurate ` (+N more)` overflow footer whenever notes are omitted by either `recallMaxItems` or the UTF-8 byte budget.
+- **Deterministic `when2call` prefilter (`shouldInvokeRecallRerank` in `scripts/dream-hook.mjs`):** Skips `gemini-decision-2` semantic recall reranking (`0ms / $0`) when exact `pathGlobs` hits already satisfy `recallMaxItems`, all dirty paths are trivial lock/asset/minified files, or every candidate note is already matched deterministically.
+- **CLI `--strict-grounding` flag (`scripts/dream-audit.mjs`):** Exposes `--strict-grounding` on `dream-audit.mjs apply --plan <file>` to fail closed with `E_UNGROUNDED_CLAIMS` when literal numeric/port/mode claims are ungrounded.
+
 ## [1.8.0] - 2026-12-19
 
 ### Added

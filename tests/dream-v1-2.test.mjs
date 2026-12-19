@@ -3,9 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { renderMarkdownReport, runDreamCycle } from "../scripts/dream-audit.mjs";
+import { parseCliArgs, renderMarkdownReport, runCli, runDreamCycle } from "../scripts/dream-audit.mjs";
 import { compactSessionsJsonl, extractSessionDelta } from "../scripts/dream-extract.mjs";
-import { collectSessionRecall, globMatchesPath, handleSessionStart, handleStop } from "../scripts/dream-hook.mjs";
+import {
+  collectSessionRecall,
+  collectSessionRecallAsync,
+  globMatchesPath,
+  handleSessionStart,
+  handleStop,
+  packRecallEntries,
+  shouldInvokeRecallRerank,
+} from "../scripts/dream-hook.mjs";
 import {
   appendJsonlSafe,
   commitLock,
@@ -327,6 +335,143 @@ test("v1.5.0: composite Stop trigger (minStops & minCheckpoints), compact transc
     const pruned = compactSessionsJsonl(prunePath, 50, { pruneMissing: true });
     assert.equal(pruned.length, 1);
     assert.equal(pruned[0].conversationId, "live");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v1.9.0: budgeted SessionStart recall packing (+N more), when2call prefilter, and CLI --strict-grounding", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dream-v190-"));
+  try {
+    // 1. packRecallEntries packs within UTF-8 byte budget and appends exact (+N more) footer
+    const packed = packRecallEntries(["item-alpha-1", "item-beta-2", "item-gamma-3"], 60, "Recall: ", 2);
+    assert.ok(Buffer.byteLength(packed, "utf8") <= 60);
+    assert.match(packed, /item-alpha-1/);
+    assert.match(packed, /\(\+[234] more\)$/);
+
+    // 2. shouldInvokeRecallRerank deterministic fast-skip rules
+    assert.equal(
+      shouldInvokeRecallRerank({
+        dirtyPaths: ["package-lock.json", "assets/logo.png"],
+        allNotes: [{ relPath: "docs/solutions/a.md", title: "A" }],
+        maxItems: 3,
+      }).reason,
+      "trivial_dirty_paths",
+    );
+    assert.equal(
+      shouldInvokeRecallRerank({
+        dirtyPaths: ["scripts/a.mjs"],
+        matched: ["1", "2", "3"],
+        matchedTotal: 3,
+        exactGlobMatches: 3,
+        allNotes: [1, 2, 3, 4],
+        maxItems: 3,
+      }).reason,
+      "exact_glob_quota_met",
+    );
+    assert.equal(
+      shouldInvokeRecallRerank({
+        dirtyPaths: ["scripts/a.mjs"],
+        matched: ["1", "2"],
+        matchedTotal: 2,
+        exactGlobMatches: 1,
+        allNotes: [1, 2],
+        maxItems: 3,
+      }).reason,
+      "all_notes_already_matched",
+    );
+    assert.equal(
+      shouldInvokeRecallRerank({
+        dirtyPaths: ["scripts/a.mjs"],
+        matched: ["1", "2", "3"],
+        matchedTotal: 12,
+        exactGlobMatches: 0,
+        allNotes: Array.from({ length: 12 }, (_, i) => i),
+        maxItems: 3,
+      }).invoke,
+      true,
+      "Tag/module saturation above maxItems must still allow semantic reranking",
+    );
+
+    // 3. End-to-end collectSessionRecall (+N more) and collectSessionRecallAsync prefilter skipping API call
+    const ws = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(ws, "docs", "solutions"), { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      fs.writeFileSync(
+        path.join(ws, "docs", "solutions", `note-${i}.md`),
+        `---\ntitle: "Rule ${i} for hooks"\npathGlobs:\n  - "scripts/*.mjs"\n---\nBody ${i}\n`,
+        "utf8",
+      );
+    }
+    const isoEnv = {
+      HOME: tmp,
+      GEMINI_HOME: path.join(tmp, ".gemini"),
+      PI_CODING_AGENT_DIR: path.join(tmp, ".omp", "agent"),
+      AGY_DREAM_RECALL_RERANK: "on",
+      GEMINI_API_KEY: "dummy-key",
+    };
+    const policy = loadPolicy(ws, isoEnv, { homeDir: tmp });
+    const detRecall = collectSessionRecall(ws, policy, { dirtyPaths: ["scripts/app.mjs"], budgetMs: 5_000 });
+    assert.match(detRecall, /\(\+\d+ more\)$/);
+    assert.ok(Buffer.byteLength(detRecall, "utf8") <= policy.recallMaxBytes);
+
+    let rerankFetchCalls = 0;
+    const asyncRecall = await collectSessionRecallAsync(ws, policy, {
+      dirtyPaths: ["scripts/app.mjs"],
+      budgetMs: 5_000,
+      env: isoEnv,
+      fetchFn: async () => {
+        rerankFetchCalls += 1;
+        throw new Error("should be skipped by exact_glob_quota_met prefilter");
+      },
+    });
+    assert.equal(rerankFetchCalls, 0);
+    assert.match(asyncRecall, /\(\+\d+ more\)$/);
+
+    // 4. parseCliArgs and runCli support --strict-grounding
+    const parsed = parseCliArgs(["apply", "--workspace", ws, "--plan", "plan.json", "--strict-grounding"]);
+    assert.equal(parsed.strictGrounding, true);
+
+    const dataDir = path.join(tmp, "data");
+    const planPath = path.join(tmp, "plan.json");
+    fs.writeFileSync(
+      planPath,
+      JSON.stringify({
+        changes: [
+          {
+            relPath: "docs/solutions/ungrounded-cli.md",
+            expectedSha256: null,
+            content: "---\ntitle: CLI Test\n---\nBind on port 54321 with timeout 8888 ms.\n",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const origWrite = process.stdout.write.bind(process.stdout);
+    let captured = "";
+    process.stdout.write = (chunk) => {
+      captured += String(chunk);
+      return true;
+    };
+    let exitCode;
+    try {
+      exitCode = await runCli([
+        "apply",
+        "--workspace",
+        ws,
+        "--data-dir",
+        dataDir,
+        "--plan",
+        planPath,
+        "--strict-grounding",
+      ]);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    assert.equal(exitCode, 1);
+    const outObj = JSON.parse(captured);
+    assert.equal(outObj.ok, false);
+    assert.equal(outObj.code, "E_UNGROUNDED_CLAIMS");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

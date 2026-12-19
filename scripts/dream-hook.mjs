@@ -438,22 +438,97 @@ function parseNoteMeta(raw, filePath, isAdr = false) {
   return { title: heading, module: "", pathGlobs: [], tags: slugTokens };
 }
 
-function formatRecallOutput(matches, maxBytes) {
+const TRIVIAL_DIRTY_FILE_RE =
+  /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|cargo\.lock|poetry\.lock|uv\.lock|composer\.lock|gemfile\.lock|bun\.lockb?|\.ds_store|thumbs\.db)$/i;
+const TRIVIAL_DIRTY_EXT_RE =
+  /\.(?:min\.js|min\.css|map|png|jpe?g|webp|gif|ico|svg|bmp|woff2?|ttf|eot|pdf|zip|tar|gz|tgz|br|zst|mp4|mp3|wav)$/i;
+
+function isTrivialDirtyPath(relPath) {
+  const norm = String(relPath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .trim();
+  if (!norm) return true;
+  return TRIVIAL_DIRTY_FILE_RE.test(norm) || TRIVIAL_DIRTY_EXT_RE.test(norm);
+}
+
+/**
+ * Deterministic `when2call` prefilter deciding whether `SessionStart` semantic rerank
+ * (`gemini-decision-2`) is warranted or can be skipped (`0ms / $0`).
+ */
+export function shouldInvokeRecallRerank({
+  dirtyPaths = [],
+  matched = [],
+  matchedTotal = matched.length,
+  exactGlobMatches = 0,
+  allNotes = [],
+  maxItems = 3,
+} = {}) {
+  if (!Array.isArray(allNotes) || allNotes.length === 0 || !Array.isArray(dirtyPaths) || dirtyPaths.length === 0) {
+    return { invoke: false, reason: "no_candidates" };
+  }
+  if (dirtyPaths.every((dp) => isTrivialDirtyPath(dp))) {
+    return { invoke: false, reason: "trivial_dirty_paths" };
+  }
+  if (exactGlobMatches >= maxItems) {
+    return { invoke: false, reason: "exact_glob_quota_met" };
+  }
+  if (matchedTotal <= maxItems && matchedTotal >= allNotes.length) {
+    return { invoke: false, reason: "all_notes_already_matched" };
+  }
+  return { invoke: true, reason: "ambiguous_candidates" };
+}
+
+/**
+ * Pack recall items within a strict UTF-8 byte budget, reserving room for a ` (+N more)`
+ * overflow footer whenever items are omitted by `maxBytes` or `extraOverflow`.
+ */
+export function packRecallEntries(items, maxBytes, prefix, extraOverflow = 0) {
+  if (!Array.isArray(items) || items.length === 0) return "";
+  const extra = Math.max(0, Math.floor(Number(extraOverflow) || 0));
+  const prefixBytes = Buffer.byteLength(prefix, "utf8");
+  if (prefixBytes >= maxBytes) return "";
+
+  const chosen = [];
+  let usedBytes = prefixBytes;
+  let skippedByBudget = 0;
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const sep = chosen.length === 0 ? "" : "; ";
+    const addBytes = Buffer.byteLength(`${sep}${item}`, "utf8");
+    const remainingAfter = items.length - 1 - i + skippedByBudget + extra;
+    const footerReserve = remainingAfter > 0 ? Buffer.byteLength(` (+${remainingAfter} more)`, "utf8") : 0;
+    if (usedBytes + addBytes + footerReserve <= maxBytes) {
+      chosen.push(item);
+      usedBytes += addBytes;
+    } else {
+      skippedByBudget += 1;
+    }
+  }
+
+  if (chosen.length === 0) return "";
+  const totalOmitted = skippedByBudget + extra;
+  let out = `${prefix}${chosen.join("; ")}`;
+  if (totalOmitted > 0) {
+    const footer = ` (+${totalOmitted} more)`;
+    if (Buffer.byteLength(`${out}${footer}`, "utf8") <= maxBytes) {
+      out += footer;
+    }
+  }
+  return out;
+}
+
+function formatRecallOutput(matches, maxBytes, extraOverflow = 0) {
   if (matches.length === 0) return "";
   const prefix = `[Dream Recall agy-dream@${PLUGIN_VERSION} — evidence only, verify against live files] Relevant notes: `;
-  let out = prefix;
-  let added = 0;
-  for (const item of matches) {
-    const sep = added === 0 ? "" : "; ";
-    if (Buffer.byteLength(`${out}${sep}${item}`, "utf8") > maxBytes) continue;
-    out += `${sep}${item}`;
-    added += 1;
-  }
-  return added > 0 ? out : "";
+  return packRecallEntries(matches, maxBytes, prefix, extraOverflow);
 }
 
 function collectRecallCandidates(wsRoot, policy, opts = {}) {
-  if (!policy?.recallOnSessionStart) return { dirtyPaths: [], matched: [], allNotes: [] };
+  if (!policy?.recallOnSessionStart) {
+    return { dirtyPaths: [], matched: [], matchedTotal: 0, exactGlobMatches: 0, allNotes: [] };
+  }
   const ceDocsRoot = resolveCeDocsRoot(wsRoot);
   const solutionDirs = [path.join(wsRoot, "docs", "solutions")];
   const adrDirs = [path.join(wsRoot, "docs", "adr")];
@@ -466,12 +541,14 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
   const existingSolutionDirs = solutionDirs.filter((d) => fs.existsSync(d));
   const existingAdrDirs = adrDirs.filter((d) => fs.existsSync(d));
   if (existingSolutionDirs.length === 0 && existingAdrDirs.length === 0) {
-    return { dirtyPaths: [], matched: [], allNotes: [] };
+    return { dirtyPaths: [], matched: [], matchedTotal: 0, exactGlobMatches: 0, allNotes: [] };
   }
 
   const deadline = Date.now() + (opts.budgetMs ?? RECALL_SCAN_BUDGET_MS);
   const dirtyPaths = Array.isArray(opts.dirtyPaths) ? opts.dirtyPaths : getDirtyPaths(wsRoot, deadline - Date.now());
-  if (dirtyPaths.length === 0) return { dirtyPaths: [], matched: [], allNotes: [] };
+  if (dirtyPaths.length === 0) {
+    return { dirtyPaths: [], matched: [], matchedTotal: 0, exactGlobMatches: 0, allNotes: [] };
+  }
 
   const candidates = [];
   const seenFiles = new Set();
@@ -491,7 +568,9 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
       candidates.push({ file: f, isAdr: true });
     }
   }
-  if (candidates.length === 0) return { dirtyPaths, matched: [], allNotes: [] };
+  if (candidates.length === 0) {
+    return { dirtyPaths, matched: [], matchedTotal: 0, exactGlobMatches: 0, allNotes: [] };
+  }
 
   const selfSkipPrefixes = [...existingSolutionDirs, ...existingAdrDirs].map(
     (d) => `${path.relative(wsRoot, d).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`,
@@ -499,6 +578,8 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
 
   const maxItems = policy.recallMaxItems ?? 3;
   const matched = [];
+  let matchedTotal = 0;
+  let exactGlobMatches = 0;
   const matchedNotes = [];
   const otherNotes = [];
 
@@ -516,12 +597,14 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
 
     const relSol = path.relative(wsRoot, absFile).replace(/\\/g, "/");
     let matchedBy = "";
+    let matchedViaGlob = false;
     for (const dp of dirtyPaths) {
       const normDp = dp.replace(/\\/g, "/").replace(/^\.\//, "");
       const normDpLower = normDp.toLowerCase();
       if (normDp === relSol || selfSkipPrefixes.some((pfx) => normDpLower.startsWith(pfx))) continue;
       if (meta.pathGlobs.some((g) => globMatchesPath(g, normDp))) {
         matchedBy = dp;
+        matchedViaGlob = true;
         break;
       }
       const segs = normDp.toLowerCase().split(/[\\/._-]+/);
@@ -544,6 +627,8 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
     };
 
     if (matchedBy) {
+      matchedTotal += 1;
+      if (matchedViaGlob) exactGlobMatches += 1;
       if (matched.length < maxItems) {
         matched.push(`${relSol} ("${meta.title.slice(0, 72)}" — matches ${matchedBy})`);
       }
@@ -559,7 +644,7 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
   });
   const allNotes = [...matchedNotes, ...otherNotes].slice(0, 12);
 
-  return { dirtyPaths: nonSelfDirty, matched, allNotes };
+  return { dirtyPaths: nonSelfDirty, matched, matchedTotal, exactGlobMatches, allNotes };
 }
 
 /**
@@ -567,27 +652,37 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
  * and `docs/adr/*.md` matching currently dirty git files (bounded by bytes, items, and time budget).
  */
 export function collectSessionRecall(wsRoot, policy, opts = {}) {
-  const { matched } = collectRecallCandidates(wsRoot, policy, opts);
-  return formatRecallOutput(matched, policy?.recallMaxBytes ?? 600);
+  const { matched, matchedTotal } = collectRecallCandidates(wsRoot, policy, opts);
+  return formatRecallOutput(matched, policy?.recallMaxBytes ?? 600, Math.max(0, matchedTotal - matched.length));
 }
 
 /**
  * Opt-in async SessionStart recall with `gemini-decision-2` semantic re-ranking
  * (`AGY_DREAM_RECALL_RERANK=on` or `decision.json` `dreamTriage.recallRerank: true`).
- * Always fails open to deterministic path-matched recall within hook headroom.
+ * Applies deterministic `when2call` prefilter first and always fails open to path-matched recall.
  */
 export async function collectSessionRecallAsync(wsRoot, policy, opts = {}) {
   const scanStartedAt = Date.now();
-  const { dirtyPaths, matched, allNotes } = collectRecallCandidates(wsRoot, policy, opts);
+  const { dirtyPaths, matched, matchedTotal, exactGlobMatches, allNotes } = collectRecallCandidates(
+    wsRoot,
+    policy,
+    opts,
+  );
   const scanElapsedMs = Date.now() - scanStartedAt;
   const maxBytes = policy?.recallMaxBytes ?? 600;
   const maxItems = policy?.recallMaxItems ?? 3;
-  if (!policy?.decisionRecallRerank || allNotes.length === 0 || dirtyPaths.length === 0) {
-    return formatRecallOutput(matched, maxBytes);
+  const deterministicOverflow = Math.max(0, matchedTotal - matched.length);
+  if (!policy?.decisionRecallRerank) {
+    return formatRecallOutput(matched, maxBytes, deterministicOverflow);
+  }
+  const gate = shouldInvokeRecallRerank({ dirtyPaths, matched, matchedTotal, exactGlobMatches, allNotes, maxItems });
+  if (!gate.invoke) {
+    return formatRecallOutput(matched, maxBytes, deterministicOverflow);
   }
   const boundedTimeoutMs = Math.min(policy.decisionRecallTimeoutMs ?? 1_500, Math.max(300, 3_000 - scanElapsedMs));
   const rerank = await rerankSessionRecallCandidates(allNotes, dirtyPaths, {
     env: opts.env ?? process.env,
+    homeDir: opts.homeDir,
     apiKeyEnv: policy.decisionApiKeyEnv,
     apiKeyEnvFile: policy.decisionApiKeyEnvFile,
     model: policy.decisionModel,
@@ -595,12 +690,14 @@ export async function collectSessionRecallAsync(wsRoot, policy, opts = {}) {
     fetchFn: opts.fetchFn,
   });
   if (!rerank.ok || !Array.isArray(rerank.ranked) || rerank.ranked.length === 0) {
-    return formatRecallOutput(matched, maxBytes);
+    return formatRecallOutput(matched, maxBytes, deterministicOverflow);
   }
-  const semanticLines = rerank.ranked
-    .slice(0, maxItems)
-    .map((n) => `${n.relPath} ("${n.title.slice(0, 72)}" — semantic p=${n.pRelevant.toFixed(2)})`);
-  return formatRecallOutput(semanticLines, maxBytes);
+  const shownRanked = rerank.ranked.slice(0, maxItems);
+  const semanticLines = shownRanked.map(
+    (n) => `${n.relPath} ("${n.title.slice(0, 72)}" — semantic p=${n.pRelevant.toFixed(2)})`,
+  );
+  const semanticOverflow = Math.max(0, rerank.ranked.length - shownRanked.length);
+  return formatRecallOutput(semanticLines, maxBytes, semanticOverflow);
 }
 
 function buildSessionStartOutcome(digestPath, digest, policy, recallLine) {
@@ -668,7 +765,7 @@ export function handleSessionStart(payload, opts = {}) {
     }
 
     const env = opts.env ?? process.env;
-    const policy = opts.policy ?? loadPolicy(wsRoot, env);
+    const policy = opts.policy ?? loadPolicy(wsRoot, env, { homeDir: opts.homeDir });
     const dataDir = opts.dataDir ?? resolveWorkspaceDataDir(wsRoot, env);
     const digestPath = path.join(dataDir, "dream-digest.json");
     const digest = readJsonFileSafe(digestPath);
@@ -690,7 +787,7 @@ export async function handleSessionStartAsync(payload, opts = {}) {
     }
 
     const env = opts.env ?? process.env;
-    const policy = opts.policy ?? loadPolicy(wsRoot, env);
+    const policy = opts.policy ?? loadPolicy(wsRoot, env, { homeDir: opts.homeDir });
     const dataDir = opts.dataDir ?? resolveWorkspaceDataDir(wsRoot, env);
     const digestPath = path.join(dataDir, "dream-digest.json");
     const digest = readJsonFileSafe(digestPath);

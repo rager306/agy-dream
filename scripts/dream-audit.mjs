@@ -1453,6 +1453,7 @@ export function parseCliArgs(argv) {
     worker: false,
     resetDelta: false,
     allowLargeShrink: false,
+    strictGrounding: false,
     help: false,
     workspace: process.cwd(),
     error: "",
@@ -1469,6 +1470,8 @@ export function parseCliArgs(argv) {
       opts.resetDelta = true;
     } else if (arg === "--allow-large-shrink") {
       opts.allowLargeShrink = true;
+    } else if (arg === "--strict-grounding") {
+      opts.strictGrounding = true;
     } else if (VALUE_FLAGS.has(arg)) {
       if (i + 1 >= argv.length) {
         opts.error = `Missing value for ${arg}`;
@@ -1504,7 +1507,7 @@ export function parseCliArgs(argv) {
 const CLI_USAGE = [
   "Usage: node dream-audit.mjs <command> [options]",
   "Commands: audit (default), status, ingest <transcript.jsonl>, export [--format jsonl|json|markdown] [--out <file>], apply --plan <file>, restore [id|latest], tombstone <id|sha256> | --text <line>",
-  "Options: --workspace <dir> --data-dir <dir> --json --worker --reset-delta --allow-large-shrink --reason <str> --text <str> --id <cid> --format <fmt> --out <file>",
+  "Options: --workspace <dir> --data-dir <dir> --json --worker --reset-delta --allow-large-shrink --strict-grounding --reason <str> --text <str> --id <cid> --format <fmt> --out <file>",
 ].join("\n");
 
 export async function runCli(argv = process.argv.slice(2)) {
@@ -1615,6 +1618,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         policy,
         changes,
         allowLargeShrink: Boolean(opts.allowLargeShrink),
+        strictGrounding: Boolean(opts.strictGrounding),
       });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return res.ok ? 0 : 1;
