@@ -3,8 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { applyChanges, renderMarkdownReport, runDreamCycleAsync } from "../scripts/dream-audit.mjs";
+import {
+  applyChanges,
+  renderMarkdownReport,
+  runDreamCycleAsync,
+  verifyClaimGrounding,
+} from "../scripts/dream-audit.mjs";
 import { checkSolutionContradictions, triageDeltaRecords } from "../scripts/dream-decision.mjs";
+import { extractSessionDelta } from "../scripts/dream-extract.mjs";
 import { handleSessionStartAsync } from "../scripts/dream-hook.mjs";
 import { loadPolicy, loadSharedDecisionConfig } from "../scripts/dream-lib.mjs";
 
@@ -464,6 +470,104 @@ test("v1.7.0 loads shared decision.json, flags docs/solutions contradictions, an
       homeDir: ompOnlyTmp,
     });
     assert.equal(badShared.apiKeyEnvFile, null);
+
+    // v1.8.0: 429 cascade -> gemini-decision-1 + low-confidence (< 0.68) fail-safe escalation
+    const dreamModels = [];
+    const escRes = await triageDeltaRecords(
+      [{ role: "user", content: "Subtle cache invalidation edge case on port 8765 after restart.", citation: "c:1" }],
+      {
+        apiKey: "dummy-key",
+        fetchFn: async (_url, init) => {
+          const b = JSON.parse(init.body);
+          dreamModels.push(b.model);
+          if (b.model === "gemini-decision-2") {
+            return { ok: false, status: 429, text: async () => "rate limited" };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  learn_d1: { type: "noul", noul: 0.46, confidence: 0.55 },
+                  neg_d1: { type: "noul", noul: 0.1, confidence: 0.9 },
+                },
+              }),
+          };
+        },
+      },
+    );
+    assert.deepEqual(dreamModels, ["gemini-decision-2", "gemini-decision-1"]);
+    assert.equal(escRes.ok, true);
+    assert.equal(escRes.telemetry.model, "gemini-decision-1");
+    assert.equal(escRes.telemetry.fallbackFrom, "gemini-decision-2");
+    assert.equal(escRes.telemetry.escalatedLowConfidence, 1);
+    assert.equal(escRes.durableLearnings.length, 1);
+
+    // v1.8.0: rejected_approach extraction + Rejected Approaches section in report (no false positives on validation prose)
+    const rejTp = path.join(tmp, "rejected.jsonl");
+    fs.writeFileSync(
+      rejTp,
+      `${[
+        JSON.stringify({
+          type: "USER_INPUT",
+          step_index: 1,
+          content:
+            "<USER_REQUEST>We rejected the approach of a 341 MB local reranker because CPU latency was 7x slower.</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 2,
+          content: "Отказались от патчинга ASAR, потому что ломается при каждом обновлении IDE.",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 3,
+          content: "Relative apiKeyEnvFile paths are rejected by schema validation.",
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+    const rejDelta = extractSessionDelta([{ conversationId: "rej1", transcriptPath: rejTp }], {}, {});
+    assert.equal(rejDelta.records.filter((r) => r.role === "rejected_approach").length, 2);
+    const rejReport = renderMarkdownReport({
+      ranAt: "2026-12-19T00:00:00Z",
+      scannedFiles: [],
+      findings: [],
+      delta: {
+        sessionsScanned: 1,
+        sessionsWithNewSteps: 1,
+        recordCount: 2,
+        rejectedApproaches: [{ citation: "rej1:1", content: "Rejected 341 MB reranker due to latency." }],
+      },
+    });
+    assert.match(rejReport, /## Rejected Approaches \(Do Not Retry\)/);
+
+    // v1.8.0: verifyClaimGrounding & strictGrounding in applyChanges (unit boundaries + spacing normalization)
+    const gBad = verifyClaimGrounding("Set timeout to 9999 ms on port 9999.", ["Timeout is 2200 ms on port 8765."]);
+    assert.equal(gBad.ok, false);
+    assert.ok(gBad.ungroundedClaims.includes("9999ms"));
+    assert.ok(gBad.ungroundedClaims.includes("port 9999"));
+    const gGood = verifyClaimGrounding("Keep timeout at 2200ms on port 8765 across 100 steps and 2 handlers.", [
+      "Timeout is 2200 ms on port 8765.",
+    ]);
+    assert.equal(gGood.ok, true);
+
+    const strictFail = applyChanges({
+      wsRoot: ws,
+      dataDir,
+      policy,
+      strictGrounding: true,
+      changes: [
+        {
+          relPath: "docs/solutions/ungrounded-test.md",
+          expectedSha256: null,
+          content: "---\ntitle: Test\n---\nUse timeout 7777 ms on port 4321.\n",
+        },
+      ],
+    });
+    assert.equal(strictFail.ok, false);
+    assert.equal(strictFail.code, "E_UNGROUNDED_CLAIMS");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

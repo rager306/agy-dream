@@ -22,6 +22,8 @@ const REAL_CMD_ERROR_RE =
   /(?:(?:^|\n)Command exited with code [1-9]\d*\b|Encountered error in (?:step|tool) execution|rejected by transport)/;
 const NEGATIVE_CONSTRAINT_RE =
   /(?:\b(?:never|do\s+not|don't|must\s+not|forbidden|prohibit(?:ed)?)\b|(?:^|[^\p{L}])(?:никогда|не\s+делай|не\s+добавляй|не\s+используй|не\s+трогай|запрещено)(?:$|[^\p{L}]))/iu;
+const REJECTED_APPROACH_RE =
+  /(?:\b(?:rejected\s+(?:the\s+|using\s+)?(?:approach|option|design|idea|plan|proposal|strategy|pattern|workaround|reranker|patching)|(?:approach|option|design|proposal)\s+(?:was\s+)?rejected|ruled\s+out|abandoned\s+(?:the\s+)?(?:approach|option|plan|idea|attempt)?|dropped\s+(?:the\s+)?(?:approach|option|reranker|idea)|dead\s+end|won't\s+use|decided\s+against|reverted\s+because|did\s+not\s+work\s+because)\b|(?:^|[^\p{L}])(?:отказались\s+от|отклонили\s+(?:подход|вариант|идею|план|решение)|отбросили\s+(?:подход|вариант|идею)|тупик|не\s+подошл[оаи]|решили\s+не\s+использовать)(?:$|[^\p{L}]))/iu;
 
 const CHECKPOINT_BOILERPLATE_RE =
   /^#\s*Resuming from a compaction[\s\S]*?(?=\n#{1,3}\s+(?!Resuming from a compaction|Parent Agent Messages)|$)/i;
@@ -223,8 +225,9 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
         const safeBody = truncateText(redactSecrets(body), maxLineChars);
         const isNeg =
           policy.extractNegativeConstraints !== false && body.length >= 16 && NEGATIVE_CONSTRAINT_RE.test(body);
+        const isRejected = body.length >= 20 && REJECTED_APPROACH_RE.test(body);
         records.push({
-          role: isNeg ? "negative_constraint" : "user",
+          role: isNeg ? "negative_constraint" : isRejected ? "rejected_approach" : "user",
           content: safeBody,
           ts,
           citation,
@@ -245,8 +248,9 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
         const rawOut = typeof ev.response === "string" ? ev.response : typeof ev.content === "string" ? ev.content : "";
         const body = rawOut.trim();
         if (!body) continue;
+        const isRejected = body.length >= 24 && REJECTED_APPROACH_RE.test(body);
         records.push({
-          role: "assistant",
+          role: isRejected ? "rejected_approach" : "assistant",
           content: truncateText(redactSecrets(body), maxLineChars),
           ts,
           citation,

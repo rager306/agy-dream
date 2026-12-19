@@ -530,6 +530,24 @@ export function renderMarkdownReport(digest) {
       lines.push(`- \`[${cites}]\`${meta} ${clean}`);
     }
   }
+  const rejectedApproaches = Array.isArray(digest.delta?.rejectedApproaches) ? digest.delta.rejectedApproaches : [];
+  if (rejectedApproaches.length > 0) {
+    lines.push(
+      "",
+      "## Rejected Approaches (Do Not Retry)",
+      "",
+      "Previously tried or explicitly rejected options from recent transcripts (keep alongside adopted solutions so future sessions do not retry dead ends):",
+      "",
+    );
+    for (const rej of rejectedApproaches) {
+      const clean = String(rej.content || "")
+        .replace(/\n+/g, " ")
+        .trim();
+      const cites =
+        Array.isArray(rej.citations) && rej.citations.length > 0 ? rej.citations.join(", ") : rej.citation || "?";
+      lines.push(`- \`[${cites}]\` ${clean}`);
+    }
+  }
   const durableLearnings = Array.isArray(digest.delta?.durableLearnings) ? digest.delta.durableLearnings : [];
   if (durableLearnings.length > 0) {
     const dt = digest.delta?.decisionTriage;
@@ -604,11 +622,63 @@ function mergeDeltaRecords(existing, fresh, maxLines) {
   return merged.length > maxLines ? merged.slice(-maxLines) : merged;
 }
 
+const GROUNDING_CLAIM_RE =
+  /(?<![\p{L}\p{N}_])(?:\d+(?:[.,]\d+)?\s*(?:(?:ms|s|sec|min|h|hrs?|hours?|days?|KiB|MiB|GB|MB|K|tok|tokens?|workers?|jobs?)(?!\p{L})|%)|port\s+\d{2,5}\b|0[0-7]{3}\b)/giu;
+
+function extractLiteralClaimTokens(text) {
+  const out = new Set();
+  const s = String(text || "");
+  for (const m of s.matchAll(GROUNDING_CLAIM_RE)) {
+    const norm = m[0]
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .replace(/(\d)\s+(?=[a-z%])/gi, "$1")
+      .trim();
+    if (norm) out.add(norm);
+  }
+  return out;
+}
+
+/**
+ * Deterministic literal claim grounding check (adapted from CrossMem claim_grounding):
+ * verifies that numeric limits, durations, ports, and octal permissions introduced
+ * in a proposed memory file update actually appear in either the prior file content
+ * or the recent redacted session delta (0 LLM calls).
+ */
+export function verifyClaimGrounding(proposedContent, groundingSources = []) {
+  const proposedClaims = extractLiteralClaimTokens(proposedContent);
+  if (proposedClaims.size === 0) return { ok: true, ungroundedClaims: [] };
+  const supported = new Set();
+  for (const src of groundingSources) {
+    for (const tok of extractLiteralClaimTokens(src)) supported.add(tok);
+  }
+  const ungroundedClaims = [];
+  for (const claim of proposedClaims) {
+    if (!supported.has(claim)) ungroundedClaims.push(claim);
+  }
+  return { ok: ungroundedClaims.length === 0, ungroundedClaims };
+}
+
 function summarizeNegativeConstraints(records) {
   const negMap = new Map();
+  const rejMap = new Map();
   let checkpointCount = 0;
   for (const rec of records) {
     if (rec?.role === "checkpoint") checkpointCount += 1;
+    if (rec?.role === "rejected_approach" && typeof rec.content === "string") {
+      const clean = rec.content.trim();
+      const key = clean.toLowerCase().replace(/\s+/g, " ");
+      if (key) {
+        const cite = rec.citation || "?";
+        const prev = rejMap.get(key);
+        if (prev) {
+          prev.seenCount += 1;
+          if (!prev.citations.includes(cite) && prev.citations.length < 5) prev.citations.push(cite);
+        } else {
+          rejMap.set(key, { citation: cite, citations: [cite], content: clean, seenCount: 1 });
+        }
+      }
+    }
     if (rec?.role === "negative_constraint" && typeof rec.content === "string") {
       const clean = rec.content.trim();
       const key = clean.toLowerCase().replace(/\s+/g, " ");
@@ -639,6 +709,7 @@ function summarizeNegativeConstraints(records) {
     negConstraints: [...negMap.values()]
       .sort((a, b) => b.seenCount - a.seenCount || b.confidence - a.confidence)
       .slice(0, 12),
+    rejectedApproaches: [...rejMap.values()].sort((a, b) => b.seenCount - a.seenCount).slice(0, 8),
   };
 }
 
@@ -700,7 +771,7 @@ export function runDreamCycle({
     const tombstoneHashes = tombstoneRows.map((r) => r.hash).filter(Boolean);
     const audit = auditWorkspace(wsRoot, resolvedPolicy, { tombstoneHashes });
 
-    const { checkpointCount, negConstraints } = summarizeNegativeConstraints(mergedDelta);
+    const { checkpointCount, negConstraints, rejectedApproaches } = summarizeNegativeConstraints(mergedDelta);
 
     const ranAt = new Date(nowMs).toISOString();
     const digest = {
@@ -721,6 +792,7 @@ export function runDreamCycle({
         newlyExtracted: delta.records.length,
         checkpointCount,
         negativeConstraints: negConstraints,
+        rejectedApproaches,
       },
       paths: {
         reportPath,
@@ -847,9 +919,10 @@ export async function runDreamCycleAsync({
 
       digest.delta.decisionTriage = triage.telemetry;
       if (triage.ok && triage.status === "ok") {
-        const { checkpointCount, negConstraints } = summarizeNegativeConstraints(triage.records);
+        const { checkpointCount, negConstraints, rejectedApproaches } = summarizeNegativeConstraints(triage.records);
         digest.delta.checkpointCount = checkpointCount;
         digest.delta.negativeConstraints = negConstraints;
+        digest.delta.rejectedApproaches = rejectedApproaches;
         digest.delta.durableLearnings = triage.durableLearnings;
         const nextDeltaContent =
           triage.records.map((r) => JSON.stringify(r)).join("\n") + (triage.records.length ? "\n" : "");
@@ -959,6 +1032,7 @@ export function applyChanges({
   changes,
   nowMs = Date.now(),
   allowLargeShrink = false,
+  strictGrounding = false,
   caseInsensitive = process.platform === "win32",
 }) {
   if (!Array.isArray(changes) || changes.length === 0) {
@@ -976,8 +1050,12 @@ export function applyChanges({
     const digestPath = path.join(resolvedDataDir, "dream-digest.json");
     const digest = readJsonFileSafe(digestPath);
     const tombstones = new Set(readJsonlSafe(path.join(resolvedDataDir, "tombstones.jsonl")).map((r) => r.hash));
+    const deltaGroundingText = readJsonlSafe(path.join(resolvedDataDir, "delta-latest.jsonl"))
+      .map((r) => String(r?.content || ""))
+      .join("\n");
 
     const validated = [];
+    const groundingWarnings = [];
     for (const ch of changes) {
       if (!ch || typeof ch.relPath !== "string" || typeof ch.content !== "string") {
         return { ok: false, code: "E_INVALID_CHANGE", error: "Each change requires relPath and content strings" };
@@ -1053,6 +1131,19 @@ export function applyChanges({
         }
       }
 
+      const grounding = verifyClaimGrounding(ch.content, [oldContent, deltaGroundingText]);
+      if (!grounding.ok) {
+        if (strictGrounding) {
+          return {
+            ok: false,
+            code: "E_UNGROUNDED_CLAIMS",
+            error: `Ungrounded literal claims in ${normRel}: ${grounding.ungroundedClaims.join(", ")}`,
+            ungroundedClaims: grounding.ungroundedClaims,
+          };
+        }
+        groundingWarnings.push({ relPath: normRel, ungroundedClaims: grounding.ungroundedClaims });
+      }
+
       validated.push({ absPath, relPath: normRel, existed, oldContent, newContent: ch.content });
     }
 
@@ -1117,6 +1208,7 @@ export function applyChanges({
             newlyExtracted: 0,
             checkpointCount: 0,
             negativeConstraints: [],
+            rejectedApproaches: [],
             durableLearnings: [],
             decisionTriage: null,
             contradictions: [],
@@ -1139,7 +1231,12 @@ export function applyChanges({
     });
     pruneOldBackups(path.join(resolvedDataDir, "backups"), resolvedPolicy.maxBackupsRetained);
 
-    return { ok: true, backupId, files: validated.map((v) => v.relPath) };
+    return {
+      ok: true,
+      backupId,
+      files: validated.map((v) => v.relPath),
+      ...(groundingWarnings.length > 0 ? { groundingWarnings } : {}),
+    };
   } finally {
     rollbackLock(lockPath);
   }

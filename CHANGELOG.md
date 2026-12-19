@@ -2,6 +2,13 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.8.0] - 2026-12-19
+
+### Added
+- **`gemini-decision-2 -> gemini-decision-1` cascade & spread-aware confidence escalation (`scripts/dream-decision.mjs`):** Automatically falls back to `gemini-decision-1` on HTTP `404`/`429` within remaining timeout headroom, and fail-safe keeps borderline records with low calibrated confidence (`confidence < 0.68`, `pLearn >= 0.42` or regex `pNeg >= 0.38`, recording `escalatedLowConfidence` in telemetry) so subtle decisions and constraints are not silently dropped.
+- **Rejected Approaches extraction (`scripts/dream-extract.mjs`, `scripts/dream-audit.mjs`):** Extracts explicitly rejected/abandoned options with reasons (`role: "rejected_approach"`, bilingual EN+RU patterns) alongside adopted learnings and surfaces them under `## Rejected Approaches (Do Not Retry)` in `dream-report.md` and `dream-digest.json`.
+- **Deterministic literal claim grounding (`verifyClaimGrounding` in `scripts/dream-audit.mjs`):** Verifies (with zero LLM calls) that numeric limits, durations, ports, and octal modes written by `applyChanges()` appear in either the prior file content or the recent redacted session delta, returning `groundingWarnings` (and failing closed with `E_UNGROUNDED_CLAIMS` when `strictGrounding: true`).
+
 ## [1.7.1] - 2026-12-18
 
 ### Added

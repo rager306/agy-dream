@@ -9,6 +9,8 @@ import { readEnvVarFromFile, redactSecrets } from "./dream-lib.mjs";
 
 export const DEFAULT_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
 export const DEFAULT_DECISION_MODEL = "gemini-decision-2";
+export const LEGACY_DECISION_MODEL = "gemini-decision-1";
+export const LOW_CONFIDENCE_ESCALATION_THRESHOLD = 0.68;
 export const PRICE_PER_MILLION_INPUT_USD = 0.1;
 export const DEFAULT_DECISION_TIMEOUT_MS = 8_000;
 export const DEFAULT_DECISION_MAX_ITEMS = 40;
@@ -77,35 +79,51 @@ function resolveApiKey(opts = {}) {
   return "";
 }
 
-async function postDecisions({ baseUrl, apiKey, model, input, questions, timeoutMs, fetchFn }) {
-  const body = JSON.stringify({ model, input, questions });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
-  if (typeof timer.unref === "function") timer.unref();
-
+async function postDecisions({ baseUrl, apiKey, model, input, questions, timeoutMs, fetchFn, allowFallback = true }) {
+  const candidateModels =
+    allowFallback && model === DEFAULT_DECISION_MODEL ? [DEFAULT_DECISION_MODEL, LEGACY_DECISION_MODEL] : [model];
   const startedAt = Date.now();
+  const deadlineAt = startedAt + timeoutMs;
+  let activeModel = candidateModels[0];
+  let body = "";
   let response;
-  let rawText;
-  try {
-    response = await fetchFn(baseUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body,
-      signal: controller.signal,
-    });
-    rawText = await response.text();
-  } catch (err) {
-    return {
-      ok: false,
-      status: "error",
-      latencyMs: Date.now() - startedAt,
-      error: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
-    };
-  } finally {
-    clearTimeout(timer);
+  let rawText = "";
+
+  for (let i = 0; i < candidateModels.length; i += 1) {
+    activeModel = candidateModels[i];
+    const remainingMs = Math.max(300, deadlineAt - Date.now());
+    body = JSON.stringify({ model: activeModel, input, questions });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`timeout after ${remainingMs}ms`)), remainingMs);
+    if (typeof timer.unref === "function") timer.unref();
+    try {
+      response = await fetchFn(baseUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body,
+        signal: controller.signal,
+      });
+      rawText = await response.text();
+    } catch (err) {
+      return {
+        ok: false,
+        status: "error",
+        model: activeModel,
+        latencyMs: Date.now() - startedAt,
+        error: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+    const canFallback =
+      !response.ok &&
+      (response.status === 404 || response.status === 429) &&
+      i + 1 < candidateModels.length &&
+      deadlineAt - Date.now() >= 400;
+    if (!canFallback) break;
   }
   const latencyMs = Date.now() - startedAt;
 
@@ -113,6 +131,7 @@ async function postDecisions({ baseUrl, apiKey, model, input, questions, timeout
     return {
       ok: false,
       status: "http_error",
+      model: activeModel,
       httpStatus: response.status,
       latencyMs,
       error: redactSecrets(rawText || "").slice(0, 200),
@@ -123,13 +142,14 @@ async function postDecisions({ baseUrl, apiKey, model, input, questions, timeout
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    return { ok: false, status: "invalid_json", latencyMs };
+    return { ok: false, status: "invalid_json", model: activeModel, latencyMs };
   }
 
   if (parsed?.prompt_feedback?.block_reason || !parsed?.answers || typeof parsed.answers !== "object") {
     return {
       ok: false,
       status: "blocked_or_empty",
+      model: activeModel,
       blockReason: parsed?.prompt_feedback?.block_reason || null,
       latencyMs,
     };
@@ -138,6 +158,8 @@ async function postDecisions({ baseUrl, apiKey, model, input, questions, timeout
   const inputTokens = extractInputTokens(parsed.usage, body.length);
   return {
     ok: true,
+    model: activeModel,
+    fallbackFrom: activeModel !== model ? model : null,
     answers: parsed.answers,
     latencyMs,
     inputTokens,
@@ -193,7 +215,7 @@ export async function triageDeltaRecords(records, opts = {}) {
     const rec = list[i];
     if (!rec || typeof rec.content !== "string") continue;
     if (rec.decision && typeof rec.decision === "object" && typeof rec.decision.pLearn === "number") continue;
-    if (!["user", "negative_constraint", "assistant", "tool_error"].includes(rec.role)) continue;
+    if (!["user", "negative_constraint", "rejected_approach", "assistant", "tool_error"].includes(rec.role)) continue;
     const text = redactSecrets(rec.content).replace(/\s+/g, " ").trim();
     if (text.length < 20) continue;
     eligible.push({ idx: i, rec, text: text.slice(0, 420) });
@@ -279,7 +301,8 @@ export async function triageDeltaRecords(records, opts = {}) {
       durableLearnings: existingLearnings,
       telemetry: {
         status: res.status,
-        model,
+        model: res.model || model,
+        ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}),
         httpStatus: res.httpStatus,
         blockReason: res.blockReason,
         itemsEvaluated: selected.length,
@@ -293,6 +316,7 @@ export async function triageDeltaRecords(records, opts = {}) {
   let regexFalsePositivesFiltered = 0;
   let constraintsPromoted = 0;
   let constraintsConfirmed = 0;
+  let escalatedLowConfidence = 0;
   const tierCounts = {};
 
   for (let pos = 0; pos < selected.length; pos += 1) {
@@ -305,11 +329,19 @@ export async function triageDeltaRecords(records, opts = {}) {
     const pLearn = typeof aLearn?.noul === "number" && Number.isFinite(aLearn.noul) ? aLearn.noul : null;
     const pNeg = typeof aNeg?.noul === "number" && Number.isFinite(aNeg.noul) ? aNeg.noul : null;
     if (pLearn === null || pNeg === null) continue;
+    const learnConf =
+      typeof aLearn?.confidence === "number" && Number.isFinite(aLearn.confidence) ? aLearn.confidence : null;
+    const negConf = typeof aNeg?.confidence === "number" && Number.isFinite(aNeg.confidence) ? aNeg.confidence : null;
 
     const updated = nextRecords[idx];
     const wasRegexNeg = rec.role === "negative_constraint";
-    const isModelNeg = pNeg >= negThreshold;
-    const isDurable = pLearn >= learnThreshold;
+    const lowConfNegKeep =
+      wasRegexNeg && negConf !== null && negConf < LOW_CONFIDENCE_ESCALATION_THRESHOLD && pNeg >= 0.38;
+    const isModelNeg = pNeg >= negThreshold || lowConfNegKeep;
+    const lowConfLearnKeep = learnConf !== null && learnConf < LOW_CONFIDENCE_ESCALATION_THRESHOLD && pLearn >= 0.42;
+    const isDurable = pLearn >= learnThreshold || lowConfLearnKeep;
+    const wasEscalated = (lowConfLearnKeep && pLearn < learnThreshold) || (lowConfNegKeep && pNeg < negThreshold);
+    if (wasEscalated) escalatedLowConfidence += 1;
 
     if (wasRegexNeg && !isModelNeg) {
       updated.role = "user";
@@ -326,6 +358,7 @@ export async function triageDeltaRecords(records, opts = {}) {
       pNeg: Number(pNeg.toFixed(3)),
       durable: isDurable,
     };
+    if (wasEscalated) decisionObj.escalatedLowConfidence = true;
     if (typeof aTier?.choice === "string" && aTier.choice.trim()) {
       decisionObj.tier = aTier.choice.trim();
       tierCounts[decisionObj.tier] = (tierCounts[decisionObj.tier] || 0) + 1;
@@ -345,12 +378,14 @@ export async function triageDeltaRecords(records, opts = {}) {
   const durableLearnings = collectDurableLearnings(nextRecords);
   const telemetry = {
     status: "ok",
-    model,
+    model: res.model || model,
+    ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}),
     itemsEvaluated: selected.length,
     durableLearnings: durableLearnings.length,
     regexFalsePositivesFiltered,
     constraintsConfirmed,
     constraintsPromoted,
+    escalatedLowConfidence,
     tierCounts,
     latencyMs: res.latencyMs,
     inputTokens: res.inputTokens,
