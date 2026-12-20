@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.9.2] - 2026-12-20
+
+### Changed
+- **Modular decomposition of `scripts/dream-lib.mjs` and `scripts/dream-hook.mjs`:** Split the 997-line shared library into `scripts/dream-runtime.mjs` and `scripts/dream-policy.mjs` (preserving all 31 re-exported symbols on `scripts/dream-lib.mjs`), and extracted `SessionStart` path-matched/semantic recall into `scripts/dream-recall.mjs` (preserving all 9 exports and `hooks.json` behavior on `scripts/dream-hook.mjs`).
+
 ## [1.9.1] - 2026-12-20
 
 ### Changed
