@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.9.1] - 2026-12-20
+
+### Changed
+- **Modular decomposition of `scripts/dream-audit.mjs`:** Split the 1,666-line audit and consolidation engine into three focused zero-dependency ESM modules (`scripts/dream-paths.mjs`, `scripts/dream-drift.mjs`, `scripts/dream-ops.mjs`) with `scripts/dream-audit.mjs` retained as the thin CLI entrypoint and 100%-compatible barrel re-exporting all 13 public functions.
+
 ## [1.9.0] - 2026-12-19
 
 ### Added
