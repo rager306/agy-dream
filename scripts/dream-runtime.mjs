@@ -375,10 +375,51 @@ export function defaultIsProcessAlive(pid) {
   }
 }
 
+function parseLockBody(body) {
+  const parts = String(body || "").split(":");
+  const holderPid = Number.parseInt(parts[0], 10);
+  const generation = parts.length > 1 ? Number.parseInt(parts[1], 10) || 0 : 0;
+  return { holderPid, generation };
+}
+
 function readLockHolderState(lockPath) {
   const st = fs.statSync(lockPath);
   const body = stripBom(fs.readFileSync(lockPath, "utf8")).trim();
-  return { mtimeMs: st.mtimeMs, holderPid: Number.parseInt(body, 10) };
+  const { holderPid, generation } = parseLockBody(body);
+  return { mtimeMs: st.mtimeMs, holderPid, generation };
+}
+
+function lockGenPathFor(lockPath) {
+  return path.join(path.dirname(lockPath), ".consolidate-gen");
+}
+
+function readLockGeneration(lockPath) {
+  try {
+    const raw = stripBom(fs.readFileSync(lockGenPathFor(lockPath), "utf8")).trim();
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveLockGeneration(lockPath, generation) {
+  try {
+    if (readLockGeneration(lockPath) >= generation) return;
+    writeFileAtomic(lockGenPathFor(lockPath), `${generation}\n`);
+  } catch {
+    // best-effort monotonic counter
+  }
+}
+
+export function verifyLockOwnership(lockPath, expected) {
+  if (!expected || !Number.isInteger(expected.pid)) return false;
+  try {
+    const state = readLockHolderState(lockPath);
+    return state.holderPid === expected.pid && state.generation === (expected.generation ?? 0);
+  } catch {
+    return false;
+  }
 }
 
 function isLiveLockHolder(state, nowMs, staleMs, isAlive) {
@@ -416,10 +457,10 @@ export function readLastConsolidatedAt(dataDirOrLockPath) {
   }
 }
 
-function writeExclusivePidLock(lockPath, pid, nowMs) {
+function writeExclusivePidLock(lockPath, pid, generation, nowMs) {
   const fd = fs.openSync(lockPath, "wx");
   try {
-    fs.writeSync(fd, `${pid}\n`, 0, "utf8");
+    fs.writeSync(fd, `${pid}:${generation}\n`, 0, "utf8");
   } finally {
     fs.closeSync(fd);
   }
@@ -438,7 +479,7 @@ function tryReclaimExistingLock(lockPath, nowMs, staleMs, isAlive) {
       return { reclaimed: false, result: { acquired: false, reason: "held", holderPid: state.holderPid } };
     }
     fs.rmSync(lockPath, { force: true });
-    return { reclaimed: true };
+    return { reclaimed: true, prevGeneration: state.generation || 0 };
   } catch {
     return { reclaimed: false, result: { acquired: false, reason: "race" } };
   }
@@ -451,20 +492,27 @@ export function tryAcquireLock(lockPath, opts = {}) {
   const isAlive = opts.isAlive ?? defaultIsProcessAlive;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
+  let minGen = readLockGeneration(lockPath);
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const generation = Math.max(minGen, readLockGeneration(lockPath)) + 1;
     try {
-      writeExclusivePidLock(lockPath, pid, nowMs);
-      return { acquired: true };
+      writeExclusivePidLock(lockPath, pid, generation, nowMs);
+      saveLockGeneration(lockPath, generation);
+      return { acquired: true, pid, generation };
     } catch (err) {
       if (err?.code !== "EEXIST") return { acquired: false, reason: "io_error" };
     }
     const reclaim = tryReclaimExistingLock(lockPath, nowMs, staleMs, isAlive);
     if (!reclaim.reclaimed) return reclaim.result;
+    minGen = Math.max(minGen, reclaim.prevGeneration || 0);
   }
   return { acquired: false, reason: "race" };
 }
 
 export function commitLock(lockPath, opts = {}) {
+  if (opts.expectedLock && !verifyLockOwnership(lockPath, opts.expectedLock)) {
+    return { committed: false, reason: "fenced_out" };
+  }
   const nowMs = opts.nowMs ?? Date.now();
   const stampPath = lastConsolidatedPathFor(lockPath);
   try {
@@ -476,9 +524,11 @@ export function commitLock(lockPath, opts = {}) {
     // best-effort fail-open
   }
   removeQuietly(lockPath);
+  return { committed: true };
 }
 
-export function rollbackLock(lockPath) {
+export function rollbackLock(lockPath, expectedLock = null) {
+  if (expectedLock && !verifyLockOwnership(lockPath, expectedLock)) return;
   removeQuietly(lockPath);
 }
 

@@ -10,7 +10,7 @@ Consolidate project memory notes (`.agents/memory/`, `docs/solutions/`) against 
 
 ## Invariants (Never Violate)
 
-1. **1x standard quota:** Never create custom agents (`agents/*.md`). For semantic synthesis, delegate to built-in `invoke_subagent(TypeName="research", Model="flash")` (or `self` when deep synthesis is requested).
+1. **1x standard quota & `agy 1.6.x` boundaries:** Never create custom agents (`agents/*.md`). For semantic synthesis, delegate to built-in `invoke_subagent(TypeName="research", Model="flash")` (or `self` when deep synthesis is requested; note `agy >= 1.6.0` runs subagents non-interactively without `ask_question`/`update_steps`, and native `/swarm` workers skip plugin `Stop` hooks per `#2739`, which is expected since `agy-dream` runs on root sessions only).
 2. **Standalone IDE fallback:** Standalone Antigravity IDE does not expose `invoke_subagent`. When `invoke_subagent` is unavailable, execute the 4 phases inline in the current turn over the compact `dream-report.md` and `delta-latest.jsonl` (never read raw multi-MB transcripts).
 3. **Authority separation:** Human-owned policy files (`AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md`) are `audit-only`. Report drift findings on them for manual PR edits; never pass them to `apply`.
 4. **Copy-on-write safety:** Never mutate mutable memory files directly before user confirmation. Always apply via `dream-audit.mjs apply --plan <file>` so authority, SHA-256 concurrency, bounded shrink (`<= 50%`), tombstone checks, and automatic backups run before writing.

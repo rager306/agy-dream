@@ -2,6 +2,13 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.10.0] - 2026-12-25
+
+### Added
+- **Fence-Before-Respawn monotonic generation CAS on consolidation locks (`scripts/dream-runtime.mjs`, `scripts/dream-ops.mjs`):** `.consolidate-lock` now records `${pid}:${generation}` backed by a monotonic `.consolidate-gen` counter and `verifyLockOwnership()`. Stale reclaimed workers detect fencing mismatches (`skipped_fenced` / `fenced_out`) before persisting artifacts, touching `.last-consolidated`, or deleting a newer worker's lock.
+- **Bounded incremental transcript window (`scripts/dream-extract.mjs`):** Caps per-session incremental reads to `MAX_INCREMENTAL_READ_BYTES` (`4 MiB`, overridable via `maxIncrementalReadBytes`), seeking cleanly to a trailing newline boundary so giant transcripts under `agy >= 1.5.15` unlimited retention never stall workers.
+- **`agy 1.6.x` runtime notes (`skills/dream/SKILL.md`, `README.md`):** Documented `1.6.0` non-interactive subagents and `#2739` (`/swarm` plugin `Stop` isolation).
+
 ## [1.9.2] - 2026-12-20
 
 ### Changed

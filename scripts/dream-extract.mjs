@@ -29,6 +29,8 @@ const CHECKPOINT_BOILERPLATE_RE =
   /^#\s*Resuming from a compaction[\s\S]*?(?=\n#{1,3}\s+(?!Resuming from a compaction|Parent Agent Messages)|$)/i;
 const CHECKPOINT_FALLBACK_HEADER_RE = /^#\s*Resuming from a compaction[^\n]*\n+(?:You are continuing work[^\n]*\n+)*/i;
 
+export const MAX_INCREMENTAL_READ_BYTES = 4 * 1024 * 1024;
+
 function stripCheckpointPreamble(raw) {
   const text = String(raw ?? "")
     .replace(/\r\n/g, "\n")
@@ -111,62 +113,90 @@ function normalizeCursorEntry(raw) {
   return { step: -1, offset: 0, source: "" };
 }
 
-/**
- * Read complete JSONL rows starting from `startOffset` bytes, advancing `endOffset`
- * only past complete newline-terminated lines so partial writes are never lost.
- */
-function readJsonlIncremental(filePath, startOffset = 0) {
-  const st = fs.statSync(filePath);
-  const reset = startOffset > st.size;
-  const effectiveOffset = reset ? 0 : startOffset;
-  const remaining = st.size - effectiveOffset;
-  if (remaining <= 0) return { rows: [], nextOffset: effectiveOffset, reset };
+function computeBoundedReadWindow(fileSize, startOffset, maxBytes) {
+  const reset = startOffset > fileSize;
+  const baseOffset = reset ? 0 : startOffset;
+  const remaining = fileSize - baseOffset;
+  if (remaining <= 0) return { readOffset: baseOffset, toRead: 0, skippedPrefix: false, reset };
+  if (remaining <= maxBytes) return { readOffset: baseOffset, toRead: remaining, skippedPrefix: false, reset };
+  return { readOffset: fileSize - maxBytes, toRead: maxBytes, skippedPrefix: true, reset };
+}
 
+function readBufferWindow(filePath, readOffset, toRead) {
   const fd = fs.openSync(filePath, "r");
   try {
-    const buf = Buffer.alloc(remaining);
+    const buf = Buffer.alloc(toRead);
     let bytesRead = 0;
-    while (bytesRead < remaining) {
-      const n = fs.readSync(fd, buf, bytesRead, remaining - bytesRead, effectiveOffset + bytesRead);
+    while (bytesRead < toRead) {
+      const n = fs.readSync(fd, buf, bytesRead, toRead - bytesRead, readOffset + bytesRead);
       if (n <= 0) break;
       bytesRead += n;
     }
-    if (bytesRead <= 0) return { rows: [], nextOffset: effectiveOffset, reset };
-    const slice = buf.subarray(0, bytesRead);
-    const lastNl = slice.lastIndexOf(0x0a);
-    if (lastNl === -1) {
-      const candidate = (effectiveOffset === 0 ? stripBom(slice.toString("utf8")) : slice.toString("utf8")).trim();
-      if (!candidate) return { rows: [], nextOffset: effectiveOffset, reset };
-      try {
-        const parsed = JSON.parse(candidate);
-        if (parsed && typeof parsed === "object") {
-          return { rows: [parsed], nextOffset: effectiveOffset + bytesRead, reset };
-        }
-      } catch {
-        // Incomplete trailing line without newline — keep offset unchanged for next read
-      }
-      return { rows: [], nextOffset: effectiveOffset, reset };
-    }
-
-    const completeBuf = slice.subarray(0, lastNl + 1);
-    const nextOffset = effectiveOffset + completeBuf.length;
-
-    const text = effectiveOffset === 0 ? stripBom(completeBuf.toString("utf8")) : completeBuf.toString("utf8");
-    const rows = [];
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === "object") rows.push(parsed);
-      } catch {
-        // skip malformed line
-      }
-    }
-    return { rows, nextOffset, reset };
+    return buf.subarray(0, bytesRead);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function parseSingleLineSlice(slice, readOffset, reset) {
+  const candidate = (readOffset === 0 ? stripBom(slice.toString("utf8")) : slice.toString("utf8")).trim();
+  if (!candidate) return { rows: [], nextOffset: readOffset, reset };
+  try {
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === "object") {
+      return { rows: [parsed], nextOffset: readOffset + slice.length, reset };
+    }
+  } catch {
+    // Incomplete trailing line without newline — keep offset unchanged for next read
+  }
+  return { rows: [], nextOffset: readOffset, reset };
+}
+
+function parseCompleteJsonlLines(text) {
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") rows.push(parsed);
+    } catch {
+      // skip malformed line
+    }
+  }
+  return rows;
+}
+
+/**
+ * Read complete JSONL rows starting from `startOffset` bytes (bounded to the trailing
+ * `maxBytes` window so multi-megabyte unlimited-retention transcripts never stall),
+ * advancing `endOffset` only past complete newline-terminated lines.
+ */
+function readJsonlIncremental(filePath, startOffset = 0, maxBytes = MAX_INCREMENTAL_READ_BYTES) {
+  const st = fs.statSync(filePath);
+  const win = computeBoundedReadWindow(st.size, startOffset, Math.max(1024, maxBytes));
+  if (win.toRead <= 0) return { rows: [], nextOffset: win.readOffset, reset: win.reset };
+
+  const slice = readBufferWindow(filePath, win.readOffset, win.toRead);
+  if (slice.length <= 0) return { rows: [], nextOffset: win.readOffset, reset: win.reset };
+
+  const lastNl = slice.lastIndexOf(0x0a);
+  if (lastNl === -1) {
+    return win.skippedPrefix
+      ? { rows: [], nextOffset: win.readOffset + slice.length, reset: win.reset }
+      : parseSingleLineSlice(slice, win.readOffset, win.reset);
+  }
+
+  let bodyStart = 0;
+  if (win.skippedPrefix) {
+    const firstNl = slice.indexOf(0x0a);
+    bodyStart = firstNl >= 0 && firstNl < lastNl ? firstNl + 1 : lastNl + 1;
+  }
+  const completeBuf = slice.subarray(bodyStart, lastNl + 1);
+  const nextOffset = win.readOffset + lastNl + 1;
+  const text =
+    win.readOffset === 0 && bodyStart === 0 ? stripBom(completeBuf.toString("utf8")) : completeBuf.toString("utf8");
+  return { rows: parseCompleteJsonlLines(text), nextOffset, reset: win.reset };
 }
 
 /**
@@ -197,7 +227,10 @@ export function extractSessionDelta(sessions, cursor = {}, policy = {}) {
     let nextOffset;
     let wasReset = false;
     try {
-      const res = readJsonlIncremental(effectivePath, startOffset);
+      const maxReadBytes = Number.isFinite(policy.maxIncrementalReadBytes)
+        ? policy.maxIncrementalReadBytes
+        : MAX_INCREMENTAL_READ_BYTES;
+      const res = readJsonlIncremental(effectivePath, startOffset, maxReadBytes);
       rows = res.rows;
       nextOffset = res.nextOffset;
       wasReset = res.reset === true;

@@ -28,6 +28,7 @@ import {
   sha256Text,
   stripBom,
   tryAcquireLock,
+  verifyLockOwnership,
   writeFileAtomic,
 } from "./dream-lib.mjs";
 import {
@@ -169,6 +170,11 @@ function readTombstoneHashes(tombstonesPath) {
     .filter(Boolean);
 }
 
+function isLockStillOwned(ctx) {
+  if (ctx.skipLock || !ctx.lockToken) return true;
+  return verifyLockOwnership(ctx.lockPath, ctx.lockToken);
+}
+
 function executeDreamCycleBody(wsRoot, dataDir, policy, opts) {
   const paths = buildDreamPaths(dataDir);
   const sessions = compactSessionsJsonl(paths.sessionsPath, policy.maxSessionsRetained, { pruneMissing: true });
@@ -181,8 +187,9 @@ function executeDreamCycleBody(wsRoot, dataDir, policy, opts) {
   const ranAt = new Date(opts.nowMs).toISOString();
   const state = { ranAt, cursorUnreadable, audit, delta, mergedDelta, cumulativeSessions, summary, paths };
   state.digest = buildDreamDigest(state);
+  if (!isLockStillOwned(opts)) return { fencedOut: true, digest: null };
   persistDreamArtifacts(paths, state, policy);
-  return state.digest;
+  return { fencedOut: false, digest: state.digest };
 }
 
 function resolveCycleEnv(opts) {
@@ -208,12 +215,18 @@ function acquireOptionalLock(ctx) {
   return tryAcquireLock(ctx.lockPath, { nowMs: ctx.nowMs, staleMs: ctx.policy.lockStaleMs, ...ctx.lockOpts });
 }
 
+function resolveLockToken(lockRes) {
+  if (!lockRes?.acquired || !Number.isInteger(lockRes.pid)) return null;
+  return { pid: lockRes.pid, generation: lockRes.generation ?? 0 };
+}
+
 function releaseLockCommit(ctx) {
-  if (!ctx.skipLock) commitLock(ctx.lockPath, { nowMs: ctx.nowMs });
+  if (ctx.skipLock) return { committed: true };
+  return commitLock(ctx.lockPath, { nowMs: ctx.nowMs, expectedLock: ctx.lockToken });
 }
 
 function releaseLockRollback(ctx) {
-  if (!ctx.skipLock) rollbackLock(ctx.lockPath);
+  if (!ctx.skipLock) rollbackLock(ctx.lockPath, ctx.lockToken);
 }
 
 function formatErrorMessage(err) {
@@ -224,10 +237,13 @@ export function runDreamCycle(opts) {
   const ctx = resolveCycleEnv(opts);
   const lockRes = acquireOptionalLock(ctx);
   if (!lockRes.acquired) return { status: "skipped_locked", reason: lockRes.reason };
+  ctx.lockToken = resolveLockToken(lockRes);
   try {
-    const digest = executeDreamCycleBody(ctx.wsRoot, ctx.dataDir, ctx.policy, ctx);
-    releaseLockCommit(ctx);
-    return { status: "completed", digest };
+    const body = executeDreamCycleBody(ctx.wsRoot, ctx.dataDir, ctx.policy, ctx);
+    if (body.fencedOut) return { status: "skipped_fenced", reason: "fenced_out" };
+    const commitRes = releaseLockCommit(ctx);
+    if (!commitRes.committed) return { status: "skipped_fenced", reason: commitRes.reason };
+    return { status: "completed", digest: body.digest };
   } catch (err) {
     releaseLockRollback(ctx);
     return { status: "error", error: formatErrorMessage(err) };
@@ -277,43 +293,51 @@ function applyTriageSummaryToDigest(digest, triage, deltaPath) {
   writeFileAtomic(deltaPath, serializeJsonl(triage.records));
 }
 
-async function applyDecisionTriagePass(wsRoot, policy, digest, opts) {
+async function applyDecisionTriagePass(ctx, digest) {
   const { deltaPath, digestPath, reportPath } = digest.paths;
-  const triage = await triageDeltaRecords(readJsonlSafe(deltaPath), buildTriageOptions(policy, opts));
+  const triage = await triageDeltaRecords(readJsonlSafe(deltaPath), buildTriageOptions(ctx.policy, ctx));
+  if (!isLockStillOwned(ctx)) return { fencedOut: true };
   digest.delta.decisionTriage = triage.telemetry;
   if (triage.ok && triage.status === "ok") {
     applyTriageSummaryToDigest(digest, triage, deltaPath);
-    if (shouldRunContradictionCheck(triage, policy)) {
-      await runDecisionContradictionPass(wsRoot, policy, digest, {
-        ...opts,
+    if (shouldRunContradictionCheck(triage, ctx.policy)) {
+      await runDecisionContradictionPass(ctx.wsRoot, ctx.policy, digest, {
+        env: ctx.env,
+        fetchFn: ctx.fetchFn,
         durableLearnings: triage.durableLearnings,
       });
+      if (!isLockStillOwned(ctx)) return { fencedOut: true };
     }
   }
   writeFileAtomic(digestPath, `${JSON.stringify(digest, null, 2)}\n`);
   writeFileAtomic(reportPath, renderMarkdownReport(digest));
+  return { fencedOut: false };
 }
 
 async function executeAsyncCycleUnlocked(ctx) {
-  const base = runDreamCycle({ ...ctx, skipLock: true });
-  if (base.status !== "completed") return base;
+  const body = executeDreamCycleBody(ctx.wsRoot, ctx.dataDir, ctx.policy, ctx);
+  if (body.fencedOut) return { status: "skipped_fenced", reason: "fenced_out" };
   if (ctx.policy.decisionTriage === true) {
-    await applyDecisionTriagePass(ctx.wsRoot, ctx.policy, base.digest, { env: ctx.env, fetchFn: ctx.fetchFn });
+    if (!isLockStillOwned(ctx)) return { status: "skipped_fenced", reason: "fenced_out" };
+    const triaged = await applyDecisionTriagePass(ctx, body.digest);
+    if (triaged.fencedOut) return { status: "skipped_fenced", reason: "fenced_out" };
   }
-  return { status: "completed", digest: base.digest };
+  return { status: "completed", digest: body.digest };
 }
 
 export async function runDreamCycleAsync(opts) {
   const ctx = resolveCycleEnv(opts);
   const lockRes = acquireOptionalLock(ctx);
   if (!lockRes.acquired) return { status: "skipped_locked", reason: lockRes.reason };
+  ctx.lockToken = resolveLockToken(lockRes);
   try {
     const res = await executeAsyncCycleUnlocked(ctx);
     if (res.status !== "completed") {
       releaseLockRollback(ctx);
       return res;
     }
-    releaseLockCommit(ctx);
+    const commitRes = releaseLockCommit(ctx);
+    if (!commitRes.committed) return { status: "skipped_fenced", reason: commitRes.reason };
     return res;
   } catch (err) {
     releaseLockRollback(ctx);
@@ -566,14 +590,18 @@ export function applyChanges(opts) {
   const lockPath = path.join(resolvedDataDir, ".consolidate-lock");
   const lockRes = tryAcquireLock(lockPath, { nowMs, staleMs: resolvedPolicy.lockStaleMs });
   if (!lockRes.acquired) return { ok: false, code: "E_LOCKED", error: `Consolidation lock held (${lockRes.reason})` };
+  const lockToken = resolveLockToken(lockRes);
 
   try {
     const ctx = buildApplyContext(opts.wsRoot, resolvedDataDir, resolvedPolicy, opts);
     const checkRes = validateAllChanges(opts.changes, ctx);
     if (checkRes.error) return checkRes.error;
+    if (!verifyLockOwnership(lockPath, lockToken)) {
+      return { ok: false, code: "E_FENCED", error: "Consolidation lock lost before applying changes" };
+    }
     return commitAppliedChanges(ctx, checkRes, nowMs);
   } finally {
-    rollbackLock(lockPath);
+    rollbackLock(lockPath, lockToken);
   }
 }
 
@@ -674,10 +702,14 @@ export function restoreBackup({ wsRoot, dataDir, backupId = "latest", nowMs = Da
   const lockPath = path.join(resolvedDataDir, ".consolidate-lock");
   const lockRes = tryAcquireLock(lockPath, { nowMs, staleMs: resolvedPolicy.lockStaleMs });
   if (!lockRes.acquired) return { ok: false, code: "E_LOCKED", error: `Consolidation lock held (${lockRes.reason})` };
+  const lockToken = resolveLockToken(lockRes);
 
   try {
     const loaded = loadBackupManifestForRestore(resolvedDataDir, backupId);
     if (loaded.error) return loaded.error;
+    if (!verifyLockOwnership(lockPath, lockToken)) {
+      return { ok: false, code: "E_FENCED", error: "Consolidation lock lost before restoring backup" };
+    }
     const applied = restoreManifestEntries(wsRoot, loaded.backupDir, loaded.manifest.files);
     if (applied.error) return applied.error;
     syncDigestHashesAfterRestore(resolvedDataDir, applied.restoredHashes);
@@ -690,7 +722,7 @@ export function restoreBackup({ wsRoot, dataDir, backupId = "latest", nowMs = Da
     });
     return { ok: true, backupId: loaded.targetId, files: applied.restored };
   } finally {
-    rollbackLock(lockPath);
+    rollbackLock(lockPath, lockToken);
   }
 }
 
