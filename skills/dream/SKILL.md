@@ -12,7 +12,7 @@ Consolidate project memory notes (`.agents/memory/`, `docs/solutions/`) against 
 
 1. **1x standard quota & `agy 1.6.x` boundaries:** Never create custom agents (`agents/*.md`). For semantic synthesis, delegate to built-in `invoke_subagent(TypeName="research", Model="flash")` (or `self` when deep synthesis is requested; note `agy >= 1.6.0` runs subagents non-interactively without `ask_question`/`update_steps`, and native `/swarm` workers skip plugin `Stop` hooks per `#2739`, which is expected since `agy-dream` runs on root sessions only).
 2. **Standalone IDE fallback:** Standalone Antigravity IDE does not expose `invoke_subagent`. When `invoke_subagent` is unavailable, execute the 4 phases inline in the current turn over the compact `dream-report.md` and `delta-latest.jsonl` (never read raw multi-MB transcripts).
-3. **Authority separation:** Human-owned policy files (`AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md`) are `audit-only`. Report drift findings on them for manual PR edits; never pass them to `apply`.
+3. **Authority separation:** Human-owned policy files (`AGENTS.md`, `CODING_STANDARDS.md`, `REVIEW.md`, `CLAUDE.md`) are `audit-only`. Report drift findings on them for manual PR edits; never pass them to `apply`. On `2brain`-managed repositories (`.2brain/repo.yaml`), `2brain` is the sole authoritative writer for `.2brain/memory/` — `dream-audit.mjs apply` fails closed with `E_2BRAIN_MANAGED`, and handoff runs through `dream-audit.mjs sleep` (`2brain sleep run --mode staged --delta ...`).
 4. **Copy-on-write safety:** Never mutate mutable memory files directly before user confirmation. Always apply via `dream-audit.mjs apply --plan <file>` so authority, SHA-256 concurrency, bounded shrink (`<= 50%`), tombstone checks, and automatic backups run before writing.
 
 ## Step 1 — Refresh Tier-1 Mechanical Audit & Redacted Delta (`$0`)
@@ -29,6 +29,7 @@ Useful cold-start, status, export, and rollback commands:
 node <plugin-root>/scripts/dream-audit.mjs ingest <path/to/transcript.jsonl> --workspace .
 node <plugin-root>/scripts/dream-audit.mjs status --workspace . --json
 node <plugin-root>/scripts/dream-audit.mjs export --format jsonl --workspace .
+node <plugin-root>/scripts/dream-audit.mjs sleep --mode staged --strict-grounding --workspace .
 node <plugin-root>/scripts/dream-audit.mjs restore latest --workspace . --json
 node <plugin-root>/scripts/dream-audit.mjs tombstone <finding-id-or-sha256> --reason "keep as-is" --workspace .
 node <plugin-root>/scripts/dream-audit.mjs tombstone --text "- Deleted bullet" --reason "forgotten" --workspace .
@@ -73,3 +74,4 @@ Override defaults via `.agents/dream.json` or environment variables:
 - `AGY_DREAM_RECALL=0` — disable zero-MCP path-matched `SessionStart` recall over `docs/solutions/*.md`, `docs/adr/*.md`, and `<docs_root>/solutions/*.md` (from `.compound-engineering/config.yaml`).
 - `AGY_DREAM_MIN_HOURS` (`24`), `AGY_DREAM_MIN_SESSIONS` (`5`), `AGY_DREAM_MIN_STOPS` (`30`), and `AGY_DREAM_MIN_CHECKPOINTS` (`2`) — composite `Stop` trigger gates (`stops` OR `checkpoints` OR `sessions + hours`).
 - `AGY_DREAM_MEMORY` — custom mutable target path(s), separated by OS path delimiter (`:` on Linux/macOS, `;` on Windows).
+- `AGY_DREAM_2BRAIN=0` — disable `2brain` wakeup/sleep delegation on `.2brain/repo.yaml` repositories (`AGY_DREAM_2BRAIN_BIN` overrides the `2brain` binary path; direct writes to `.2brain/` remain blocked).

@@ -3,6 +3,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  collect2brainWakeupRecall,
+  detect2brainRepo,
+  handoffTo2brainSleep,
+  is2brainManagedWriteTarget,
+} from "./dream-2brain.mjs";
 import { auditWorkspace, renderMarkdownReport, verifyClaimGrounding } from "./dream-drift.mjs";
 import {
   isLockHeld,
@@ -30,9 +36,13 @@ export {
   addTombstone,
   applyChanges,
   auditWorkspace,
+  collect2brainWakeupRecall,
   collectTargetFiles,
+  detect2brainRepo,
   exportBundle,
+  handoffTo2brainSleep,
   ingestSession,
+  is2brainManagedWriteTarget,
   renderMarkdownReport,
   restoreBackup,
   runDreamCycle,
@@ -41,7 +51,7 @@ export {
 };
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
-const VALID_CMDS = new Set(["audit", "status", "apply", "restore", "tombstone", "ingest", "export"]);
+const VALID_CMDS = new Set(["audit", "status", "apply", "restore", "tombstone", "ingest", "export", "sleep"]);
 const BOOL_FLAG_MAP = new Map([
   ["--help", "help"],
   ["-h", "help"],
@@ -60,12 +70,13 @@ const VALUE_FLAG_MAP = new Map([
   ["--id", "conversationId"],
   ["--format", "format"],
   ["--out", "outPath"],
+  ["--mode", "mode"],
 ]);
 
 const CLI_USAGE = [
   "Usage: node dream-audit.mjs <command> [options]",
-  "Commands: audit (default), status, ingest <transcript.jsonl>, export [--format jsonl|json|markdown] [--out <file>], apply --plan <file>, restore [id|latest], tombstone <id|sha256> | --text <line>",
-  "Options: --workspace <dir> --data-dir <dir> --json --worker --reset-delta --allow-large-shrink --strict-grounding --reason <str> --text <str> --id <cid> --format <fmt> --out <file>",
+  "Commands: audit (default), status, ingest <transcript.jsonl>, export [--format jsonl|json|markdown] [--out <file>], sleep [--mode dry-run|staged] [--strict-grounding], apply --plan <file>, restore [id|latest], tombstone <id|sha256> | --text <line>",
+  "Options: --workspace <dir> --data-dir <dir> --json --worker --reset-delta --allow-large-shrink --strict-grounding --mode <dry-run|staged> --reason <str> --text <str> --id <cid> --format <fmt> --out <file>",
 ].join("\n");
 
 function createDefaultCliOpts() {
@@ -159,6 +170,7 @@ function handleStatusCommand(opts, dataDir, policy) {
     tombstonesCount: tombstones.length,
     deltaRecords: deltaRows.length,
     backupsCount: countBackupsSafe(path.join(dataDir, "backups")),
+    twoBrain: detect2brainRepo(opts.workspace, { policy }),
     latestDigest: digest,
   };
   process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
@@ -190,6 +202,24 @@ function handleTombstoneCommand(opts, dataDir) {
   return res.ok ? 0 : 1;
 }
 
+function handleSleepCommand(opts, dataDir, policy) {
+  const exp = exportBundle({ wsRoot: opts.workspace, dataDir, format: "jsonl" });
+  if (!exp.ok) {
+    process.stdout.write(`${JSON.stringify(exp)}\n`);
+    return 1;
+  }
+  const res = handoffTo2brainSleep({
+    wsRoot: opts.workspace,
+    dataDir,
+    policy,
+    exportContent: exp.content,
+    mode: opts.mode || "staged",
+    strictGrounding: Boolean(opts.strictGrounding),
+  });
+  process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+  return res.ok ? 0 : 1;
+}
+
 function handleApplyCommand(opts, dataDir, policy) {
   const plan = opts.planPath ? readJsonFileSafe(path.resolve(opts.planPath)) : null;
   const changes = Array.isArray(plan) ? plan : plan?.changes;
@@ -214,26 +244,36 @@ async function handleAuditCommand(opts, dataDir, policy) {
   return res.status === "error" ? 1 : 0;
 }
 
+function handleIngestCommand(opts, dataDir) {
+  const res = ingestSession({
+    dataDir,
+    transcriptPath: opts.positional[0] || "",
+    conversationId: opts.conversationId || "",
+  });
+  process.stdout.write(`${JSON.stringify(res)}\n`);
+  return res.ok ? 0 : 1;
+}
+
+function handleRestoreCommand(opts, dataDir) {
+  const res = restoreBackup({ wsRoot: opts.workspace, dataDir, backupId: opts.positional[0] || "latest" });
+  process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+  return res.ok ? 0 : 1;
+}
+
+const CLI_COMMAND_HANDLERS = {
+  status: handleStatusCommand,
+  ingest: handleIngestCommand,
+  export: handleExportCommand,
+  sleep: handleSleepCommand,
+  tombstone: handleTombstoneCommand,
+  apply: handleApplyCommand,
+  restore: handleRestoreCommand,
+  audit: handleAuditCommand,
+};
+
 async function dispatchCliCommand(opts, dataDir, policy) {
-  if (opts.cmd === "status") return handleStatusCommand(opts, dataDir, policy);
-  if (opts.cmd === "ingest") {
-    const res = ingestSession({
-      dataDir,
-      transcriptPath: opts.positional[0] || "",
-      conversationId: opts.conversationId || "",
-    });
-    process.stdout.write(`${JSON.stringify(res)}\n`);
-    return res.ok ? 0 : 1;
-  }
-  if (opts.cmd === "export") return handleExportCommand(opts, dataDir);
-  if (opts.cmd === "tombstone") return handleTombstoneCommand(opts, dataDir);
-  if (opts.cmd === "apply") return handleApplyCommand(opts, dataDir, policy);
-  if (opts.cmd === "restore") {
-    const res = restoreBackup({ wsRoot: opts.workspace, dataDir, backupId: opts.positional[0] || "latest" });
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-    return res.ok ? 0 : 1;
-  }
-  return handleAuditCommand(opts, dataDir, policy);
+  const handler = CLI_COMMAND_HANDLERS[opts.cmd] ?? handleAuditCommand;
+  return handler(opts, dataDir, policy);
 }
 
 export async function runCli(argv = process.argv.slice(2)) {

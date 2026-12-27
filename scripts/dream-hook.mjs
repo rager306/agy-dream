@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { detect2brainRepo } from "./dream-2brain.mjs";
 import { compactSessionsJsonl } from "./dream-extract.mjs";
 import {
   appendJsonlSafe,
@@ -274,14 +275,22 @@ function formatFindingsPart(digest) {
   return `${findingsCount} drift finding${suffix}${breakdown ? ` (${breakdown})` : ""}`;
 }
 
-function formatSummaryLine(digest) {
-  const parts = [];
-  const findingsPart = formatFindingsPart(digest);
-  if (findingsPart) parts.push(findingsPart);
+function resolveSummaryActionHint(twoBrain) {
+  if (twoBrain?.managed && twoBrain?.delegated) {
+    return "Run /dream (or `2brain sleep run --mode staged`) to review and consolidate via 2brain.";
+  }
+  return "Run /dream to review and consolidate project memory.";
+}
+
+function formatSessionsPart(digest) {
   const newSessions = Number(digest?.delta?.sessionsWithNewSteps) || 0;
-  if (newSessions > 0) parts.push(`${newSessions} new session${newSessions === 1 ? "" : "s"} in delta`);
+  return newSessions > 0 ? `${newSessions} new session${newSessions === 1 ? "" : "s"} in delta` : "";
+}
+
+function formatSummaryLine(digest, twoBrain) {
+  const parts = [formatFindingsPart(digest), formatSessionsPart(digest)].filter(Boolean);
   const version = digest?.pluginVersion || PLUGIN_VERSION;
-  return `[Dream agy-dream@${version}] ${parts.join("; ")} (evidence only — verify against live files). Run /dream to review and consolidate project memory.`;
+  return `[Dream agy-dream@${version}] ${parts.join("; ")} (evidence only — verify against live files). ${resolveSummaryActionHint(twoBrain)}`;
 }
 
 function buildInjectOutput(message) {
@@ -301,13 +310,13 @@ function resolveSkipReason(digest) {
   return digest.surfaced === true ? "already_surfaced" : "zero_signal";
 }
 
-function buildSessionStartOutcome(digestPath, digest, policy, recallLine) {
-  if (!isDigestActionable(digest, policy)) {
+function buildSessionStartOutcome(ctx, recallLine) {
+  if (!isDigestActionable(ctx.digest, ctx.policy)) {
     if (recallLine) return { action: "recalled", output: buildInjectOutput(recallLine) };
-    return { action: "skip", reason: resolveSkipReason(digest), output: {} };
+    return { action: "skip", reason: resolveSkipReason(ctx.digest), output: {} };
   }
-  writeFileAtomic(digestPath, `${JSON.stringify({ ...digest, surfaced: true }, null, 2)}\n`);
-  const digestLine = formatSummaryLine(digest);
+  writeFileAtomic(ctx.digestPath, `${JSON.stringify({ ...ctx.digest, surfaced: true }, null, 2)}\n`);
+  const digestLine = formatSummaryLine(ctx.digest, ctx.twoBrain);
   const message = recallLine ? `${digestLine}\n${recallLine}` : digestLine;
   return { action: "surfaced", output: buildInjectOutput(message) };
 }
@@ -320,7 +329,8 @@ function prepareSessionStartContext(payload, opts) {
   const policy = opts.policy ?? loadPolicy(wsRoot, env, { homeDir: opts.homeDir });
   const dataDir = opts.dataDir ?? resolveWorkspaceDataDir(wsRoot, env);
   const digestPath = path.join(dataDir, "dream-digest.json");
-  return { skip: null, wsRoot, env, policy, digestPath, digest: readJsonFileSafe(digestPath) };
+  const twoBrain = detect2brainRepo(wsRoot, { policy, env });
+  return { skip: null, wsRoot, env, policy, digestPath, digest: readJsonFileSafe(digestPath), twoBrain };
 }
 
 export function handleSessionStart(payload, opts = {}) {
@@ -328,7 +338,7 @@ export function handleSessionStart(payload, opts = {}) {
     const ctx = prepareSessionStartContext(payload, opts);
     if (ctx.skip) return ctx.skip;
     const recallLine = collectSessionRecall(ctx.wsRoot, ctx.policy, opts);
-    return buildSessionStartOutcome(ctx.digestPath, ctx.digest, ctx.policy, recallLine);
+    return buildSessionStartOutcome(ctx, recallLine);
   } catch {
     return { action: "error", output: {} };
   }
@@ -339,7 +349,7 @@ export async function handleSessionStartAsync(payload, opts = {}) {
     const ctx = prepareSessionStartContext(payload, opts);
     if (ctx.skip) return ctx.skip;
     const recallLine = await collectSessionRecallAsync(ctx.wsRoot, ctx.policy, { ...opts, env: ctx.env });
-    return buildSessionStartOutcome(ctx.digestPath, ctx.digest, ctx.policy, recallLine);
+    return buildSessionStartOutcome(ctx, recallLine);
   } catch {
     return { action: "error", output: {} };
   }

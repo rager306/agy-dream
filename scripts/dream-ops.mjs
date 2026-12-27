@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { detect2brainRepo, is2brainManagedWriteTarget } from "./dream-2brain.mjs";
 import { checkSolutionContradictions, triageDeltaRecords } from "./dream-decision.mjs";
 import {
   auditWorkspace,
@@ -345,8 +346,15 @@ export async function runDreamCycleAsync(opts) {
   }
 }
 
-function checkChangeAuthority(wsRoot, relPath, policy, caseInsensitive) {
-  const authority = classifyPathAuthority(wsRoot, relPath, policy, caseInsensitive);
+function checkChangeAuthority(relPath, ctx) {
+  if (is2brainManagedWriteTarget(ctx.wsRoot, relPath, ctx.twoBrainRepo, ctx.caseInsensitive)) {
+    return {
+      ok: false,
+      code: "E_2BRAIN_MANAGED",
+      error: `Refused direct write to 2brain-managed path (${relPath}); run \`2brain sleep run --mode staged --delta ...\` and \`2brain sleep accept\``,
+    };
+  }
+  const authority = classifyPathAuthority(ctx.wsRoot, relPath, ctx.policy, ctx.caseInsensitive);
   if (authority === "symlink-blocked")
     return { ok: false, code: "E_SYMLINK", error: `Refused to write through symlink: ${relPath}` };
   if (authority === "audit-only")
@@ -447,7 +455,7 @@ function validateSingleChange(ch, ctx) {
       error: { ok: false, code: "E_INVALID_CHANGE", error: "Each change requires relPath and content strings" },
     };
   }
-  const authErr = checkChangeAuthority(ctx.wsRoot, ch.relPath, ctx.policy, ctx.caseInsensitive);
+  const authErr = checkChangeAuthority(ch.relPath, ctx);
   if (authErr) return { error: authErr };
   const target = readLiveChangeTarget(ctx.wsRoot, ch.relPath);
   const preErr = checkOptimisticHash(ch, target, ctx) || checkShrinkAndTombstones(ch, target, ctx);
@@ -557,6 +565,7 @@ function buildApplyContext(wsRoot, dataDir, policy, opts) {
     allowLargeShrink: Boolean(opts.allowLargeShrink),
     strictGrounding: Boolean(opts.strictGrounding),
     caseInsensitive: opts.caseInsensitive ?? process.platform === "win32",
+    twoBrainRepo: detect2brainRepo(wsRoot, { policy, env: opts.env }),
   };
 }
 
@@ -805,6 +814,7 @@ function formatMarkdownExport(digest, delta) {
 function buildExportMeta(wsRoot, digest, findingsCount, deltaCount) {
   return {
     schema: "agy-dream.export/v1",
+    producer: "agy-dream",
     pluginVersion: digest?.pluginVersion || PLUGIN_VERSION,
     workspace: path.basename(path.resolve(wsRoot)),
     ranAt: digest?.ranAt || null,

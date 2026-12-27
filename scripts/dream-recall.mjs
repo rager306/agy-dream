@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { collect2brainWakeupRecall } from "./dream-2brain.mjs";
 import { rerankSessionRecallCandidates } from "./dream-decision.mjs";
 import { isLikelyBinaryFile, isWslUncPath, readPluginVersion, resolveCeDocsRoot, stripBom } from "./dream-lib.mjs";
 
@@ -454,7 +455,26 @@ function collectRecallCandidates(wsRoot, policy, opts = {}) {
   };
 }
 
+function try2brainSessionRecall(wsRoot, policy, opts) {
+  if (!policy?.recallOnSessionStart || policy?.twoBrainDelegate === false) return "";
+  const dirtyPaths = Array.isArray(opts.dirtyPaths)
+    ? opts.dirtyPaths
+    : getDirtyPaths(wsRoot, opts.budgetMs ?? RECALL_SCAN_BUDGET_MS);
+  if (dirtyPaths.length === 0) return "";
+  const delegated = collect2brainWakeupRecall(wsRoot, policy, {
+    dirtyPaths,
+    env: opts.env,
+    bin: opts.twoBrainBin,
+    spawnFn: opts.twoBrainSpawnFn,
+    timeoutMs: opts.twoBrainTimeoutMs,
+    packFn: packRecallEntries,
+  });
+  return delegated.ok && delegated.line ? delegated.line : "";
+}
+
 export function collectSessionRecall(wsRoot, policy, opts = {}) {
+  const delegatedLine = try2brainSessionRecall(wsRoot, policy, opts);
+  if (delegatedLine) return delegatedLine;
   const { matched, matchedTotal } = collectRecallCandidates(wsRoot, policy, opts);
   return formatRecallOutput(matched, policy?.recallMaxBytes ?? 600, Math.max(0, matchedTotal - matched.length));
 }
@@ -483,6 +503,8 @@ function hasValidRankedResults(rerank) {
 }
 
 export async function collectSessionRecallAsync(wsRoot, policy, opts = {}) {
+  const delegatedLine = try2brainSessionRecall(wsRoot, policy, opts);
+  if (delegatedLine) return delegatedLine;
   const scanStartedAt = Date.now();
   const scan = collectRecallCandidates(wsRoot, policy, opts);
   const maxBytes = policy?.recallMaxBytes ?? 600;

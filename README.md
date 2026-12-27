@@ -59,6 +59,8 @@ agy plugin install https://github.com/rager306/agy-dream
 | `AGY_DREAM_DECISION_LEARN_THRESHOLD` | `0.6` | Minimum `noul` probability for a record to surface under `High-Signal Learnings` |
 | `AGY_DREAM_DECISION_NEG_THRESHOLD` | `0.5` | Minimum `noul` probability to confirm/promote a `negative_constraint` |
 | `AGY_DREAM_MEMORY` | `MEMORY.md`, `.agents/memory`, `docs/solutions` | Custom mutable target path(s), separated by OS path delimiter |
+| `AGY_DREAM_2BRAIN` | `1` | Set to `0` / `false` / `off` to disable `2brain wakeup --dirty-paths` and `2brain sleep` delegation on `.2brain/repo.yaml` repositories |
+| `AGY_DREAM_2BRAIN_BIN` | `2brain` | Override the `2brain` binary path used for delegated wakeup recall and sleep handoff |
 | `AGY_DREAM_DATA_DIR` | `PLUGIN_DATA` or derived app data dir | Override writable workspace state directory |
 
 Additional retention and audit thresholds (`maxBackupsRetained`, `maxRunsRetained`, `maxSessionsRetained`, `maxDeltaLines`, `checkpointMaxChars`, `toolErrorMaxChars`, `extractCheckpoints`, `extractNegativeConstraints`, `recallOnSessionStart`, `recallMaxItems`, `recallMaxBytes`, `auditPolicyDuplicates`, `jaccardThreshold`, `maxIndexLines`, `maxIndexBytes`, `maxShrinkRatio`, `targets`) are configurable in `.agents/dream.json`.
@@ -70,6 +72,7 @@ node scripts/dream-audit.mjs audit --workspace . --json
 node scripts/dream-audit.mjs status --workspace . --json
 node scripts/dream-audit.mjs ingest <path/to/transcript.jsonl> --workspace .
 node scripts/dream-audit.mjs export --format jsonl --workspace .
+node scripts/dream-audit.mjs sleep --mode staged --strict-grounding --workspace .
 node scripts/dream-audit.mjs apply --plan <plan.json> --workspace . --json
 node scripts/dream-audit.mjs restore latest --workspace . --json
 node scripts/dream-audit.mjs tombstone <id-or-sha256> --reason "keep" --workspace .

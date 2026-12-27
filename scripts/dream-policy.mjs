@@ -43,6 +43,8 @@ export const DEFAULT_POLICY = Object.freeze({
   maxIndexLines: 200,
   maxIndexBytes: 25 * 1024,
   maxShrinkRatio: 0.5,
+  twoBrainDelegate: true,
+  twoBrainBin: "2brain",
   targets: Object.freeze([
     Object.freeze({ path: "MEMORY.md", kind: "file", mode: "mutable" }),
     Object.freeze({ path: ".agents/memory", kind: "dir", mode: "mutable" }),
@@ -273,6 +275,10 @@ export function loadSharedDecisionConfig(opts = {}) {
   };
 }
 
+function nonEmptyStr(val, fallback) {
+  return typeof val === "string" && val.trim() ? val.trim() : fallback;
+}
+
 function buildCorePolicyFromRepo(repoCfg) {
   const cfg = repoCfg || {};
   return {
@@ -304,6 +310,8 @@ function buildCorePolicyFromRepo(repoCfg) {
     maxIndexLines: parsePosInt(cfg.maxIndexLines, DEFAULT_POLICY.maxIndexLines, { min: 20 }),
     maxIndexBytes: parsePosInt(cfg.maxIndexBytes, DEFAULT_POLICY.maxIndexBytes, { min: 1024 }),
     maxShrinkRatio: parsePosNum(cfg.maxShrinkRatio, DEFAULT_POLICY.maxShrinkRatio, { min: 0.05, max: 0.95 }),
+    twoBrainDelegate: pickBool(cfg.twoBrainDelegate, undefined, DEFAULT_POLICY.twoBrainDelegate),
+    twoBrainBin: nonEmptyStr(cfg.twoBrainBin, DEFAULT_POLICY.twoBrainBin),
     targets: sanitizeTargets(cfg.targets, DEFAULT_POLICY.targets),
   };
 }
@@ -404,6 +412,8 @@ function applyEnvOverrides(policy, wsRoot, env) {
     min: 0.05,
     max: 0.98,
   });
+  policy.twoBrainDelegate = parseBoolEnv(env.AGY_DREAM_2BRAIN, policy.twoBrainDelegate);
+  policy.twoBrainBin = nonEmptyStr(env.AGY_DREAM_2BRAIN_BIN, policy.twoBrainBin);
   applyMemoryEnvOverride(policy, wsRoot, env);
 }
 

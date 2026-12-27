@@ -2,6 +2,15 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.11.0] - 2026-12-27
+
+### Added
+- **Authoritative `2brain` delegation (`scripts/dream-2brain.mjs`, `ADR-0015` / `spec/04`):**
+  - Detects `2brain`-managed workspaces via symlink-safe, confined `.2brain/repo.yaml` inspection (`detect2brainRepo`), surfaced in `dream-audit.mjs status --json` and `SessionStart` digest hints.
+  - Enforces single-writer authority in `applyChanges` (`E_2BRAIN_MANAGED`): refuses direct writes into `.2brain/` and `2brain`-managed `memory_root` directories.
+  - Delegates `SessionStart` path-matched recall to `2brain wakeup <ws> --repo <id> --dirty-paths ... --json` with fail-open fallback to local `docs/solutions/` + `docs/adr/` scanning when `2brain` is absent or returns no hits (`AGY_DREAM_2BRAIN=0` to disable, `AGY_DREAM_2BRAIN_BIN` to override).
+  - Adds `node scripts/dream-audit.mjs sleep [--mode dry-run|staged] [--strict-grounding]` (`handoffTo2brainSleep`) exporting `agy-dream.export/v1` JSONL directly to `2brain sleep run --mode staged --delta ... --json` with fail-closed mode validation.
+
 ## [1.10.0] - 2026-12-25
 
 ### Added
