@@ -171,8 +171,9 @@ function defaultSpawnWorker(wsRoot, dataDir) {
   child.unref();
 }
 
-function maybeCompactSessionsFile(sessionsPath, policy) {
+function maybeCompactSessionsFile(sessionsPath, policy, lockCtx = null) {
   try {
+    if (lockCtx && isLockHeld(lockCtx.lockPath, lockCtx.nowMs, policy.lockStaleMs, lockCtx.isAlive)) return;
     if (fs.existsSync(sessionsPath) && fs.statSync(sessionsPath).size > 32 * 1024) {
       compactSessionsJsonl(sessionsPath, policy.maxSessionsRetained, { pruneMissing: true });
     }
@@ -255,7 +256,11 @@ export function handleStop(payload, opts = {}) {
       appendJsonlSafe(sessionsPath, { conversationId: cid, transcriptPath: check.transcriptPath, lastSeenAt: nowMs });
     }
     if (!policy.auto) {
-      maybeCompactSessionsFile(sessionsPath, policy);
+      maybeCompactSessionsFile(sessionsPath, policy, {
+        lockPath: path.join(dataDir, ".consolidate-lock"),
+        nowMs,
+        isAlive: opts.isAlive ?? defaultIsProcessAlive,
+      });
       return { action: "recorded", reason: "auto_disabled", output: {} };
     }
     return evaluateStopGates({ wsRoot: check.wsRoot, dataDir, sessionsPath, policy, nowMs, opts });

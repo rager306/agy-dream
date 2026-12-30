@@ -67,8 +67,9 @@ const PATH_LIKE_RE = /[\\/]/;
 const KNOWN_SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
   /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{16,}=*/g,
-  /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|sk_(?:live|test)_|pk_(?:live|test)_|rk_(?:live|test)_|AIza|xox[baprs]-|tvly-|jina_|keen_)[A-Za-z0-9_-]{12,}\b/g,
-  /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?([^\s"',;]{8,})["']?/gi,
+  /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|sk_(?:live|test)_|pk_(?:live|test)_|rk_(?:live|test)_|AIza|AKIA|ASIA|xox[baprs]-|tvly-|jina_|keen_)[A-Za-z0-9_-]{12,}\b/g,
+  /\b(typesafe_api_key|openai_api_key|anthropic_api_key|gemini_api_key|google_api_key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret[_-]?key)\s*([:=])\s*["']?([^\s"',;]{8,})["']?/gi,
+  /(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
 ];
 
 function isPlainObject(val) {
@@ -243,7 +244,7 @@ function parseOptionalMaxItems(rawMaxItems) {
 
 function parseDreamSubConfig(dreamSub, rawObj) {
   return {
-    timeoutMs: parsePosNum(dreamSub.timeoutMs ?? rawObj.timeoutMs, null, { min: 500, max: 30_000 }),
+    timeoutMs: parsePosNum(dreamSub.timeoutMs ?? rawObj.timeoutMs, null, { min: 300, max: 30_000 }),
     learnThreshold: parsePosNum(dreamSub.learnThreshold, null, { min: 0.05, max: 0.98 }),
     negThreshold: parsePosNum(dreamSub.negThreshold, null, { min: 0.05, max: 0.98 }),
     maxItems: parseOptionalMaxItems(dreamSub.maxItems),
@@ -455,6 +456,7 @@ export function redactSecrets(input) {
   out = out.replace(KNOWN_SECRET_PATTERNS[1], "$1 [REDACTED_TOKEN]");
   out = out.replace(KNOWN_SECRET_PATTERNS[2], "[REDACTED_KEY]");
   out = out.replace(KNOWN_SECRET_PATTERNS[3], "$1$2[REDACTED]");
+  out = out.replace(KNOWN_SECRET_PATTERNS[4], "$1[REDACTED]@");
   return out.replace(/\b[A-Za-z0-9_-]{28,}\b/g, (tok) =>
     isHighEntropySecretToken(tok) ? "[REDACTED_HIGH_ENTROPY]" : tok,
   );

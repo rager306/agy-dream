@@ -1,7 +1,20 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.8/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
   "files": {
-    "includes": ["**/*.mjs", "**/*.js", "**/*.json", "!**/node_modules", "!**/.git"]
+    "includes": [
+      "**/*.mjs",
+      "**/*.js",
+      "**/*.json",
+      "!**/node_modules",
+      "!**/.git",
+      "!!**/.repowise",
+      "!!**/.repowise-workspace"
+    ]
   },
   "formatter": {
     "enabled": true,

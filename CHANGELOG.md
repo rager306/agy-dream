@@ -2,6 +2,13 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.11.1] - 2026-12-30
+
+### Fixed
+- **Decision 2 cascade telemetry & redaction parity (`scripts/dream-decision.mjs`, `scripts/dream-policy.mjs`):** Logged resolved `res.model` and `fallbackFrom` in `checkSolutionContradictions` and `rerankSessionRecallCandidates`, aligned `timeoutMs` lower bound (`300..30000`), and added `AKIA`/`ASIA`, URL credentials, and `TYPESAFE_API_KEY` redaction.
+- **Lock-aware `sessions.jsonl` compaction (`scripts/dream-hook.mjs`):** Skipped `maybeCompactSessionsFile` under `auto: false` when `.consolidate-lock` is held to eliminate compaction races with active workers.
+- **Biome VCS ignore (`biome.json`):** Enabled `vcs.useIgnoreFile: true` and `!!**/.repowise`.
+
 ## [1.11.0] - 2026-12-27
 
 ### Added

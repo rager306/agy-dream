@@ -416,6 +416,12 @@ function extractTokens(text) {
  * existing `docs/solutions/*.md` notes in a single `gemini-decision-2` batch.
  * Pre-filters pairs by lexical overlap (capped at 20 pairs) and always fails open.
  */
+function attachModelTelemetry(target, res, fallbackModel) {
+  target.model = res.model || fallbackModel;
+  if (res.fallbackFrom) target.fallbackFrom = res.fallbackFrom;
+  return target;
+}
+
 export async function checkSolutionContradictions(durableLearnings, existingNotes, opts = {}) {
   const learnings = Array.isArray(durableLearnings) ? durableLearnings.slice(0, 8) : [];
   const notes = Array.isArray(existingNotes) ? existingNotes.slice(0, 16) : [];
@@ -517,7 +523,11 @@ export async function checkSolutionContradictions(durableLearnings, existingNote
       ok: false,
       status: res.status,
       contradictions: [],
-      telemetry: { status: res.status, model, pairsEvaluated: selectedPairs.length, latencyMs: res.latencyMs },
+      telemetry: attachModelTelemetry(
+        { status: res.status, pairsEvaluated: selectedPairs.length, latencyMs: res.latencyMs },
+        res,
+        model,
+      ),
     };
   }
 
@@ -546,15 +556,18 @@ export async function checkSolutionContradictions(durableLearnings, existingNote
     ok: true,
     status: "ok",
     contradictions: contradictions.slice(0, 8),
-    telemetry: {
-      status: "ok",
+    telemetry: attachModelTelemetry(
+      {
+        status: "ok",
+        pairsEvaluated: selectedPairs.length,
+        flagged: contradictions.length,
+        latencyMs: res.latencyMs,
+        inputTokens: res.inputTokens,
+        estimatedCostUsd: res.estimatedCostUsd,
+      },
+      res,
       model,
-      pairsEvaluated: selectedPairs.length,
-      flagged: contradictions.length,
-      latencyMs: res.latencyMs,
-      inputTokens: res.inputTokens,
-      estimatedCostUsd: res.estimatedCostUsd,
-    },
+    ),
   };
 }
 
@@ -610,5 +623,5 @@ export async function rerankSessionRecallCandidates(candidates, dirtyPaths, opts
     }
   }
   scored.sort((a, b) => b.pRelevant - a.pRelevant);
-  return { ok: true, ranked: scored, latencyMs: res.latencyMs };
+  return attachModelTelemetry({ ok: true, ranked: scored, latencyMs: res.latencyMs }, res, model);
 }
