@@ -76,7 +76,7 @@ test("applyChanges refuses direct writes to .2brain/ and 2brain-managed memory_r
       'type: 2brain.repo\nname: svc-beta\nmemory_root: ".2brain/memory"\n',
       "utf8",
     );
-    const policy = loadPolicy(ws, { AGY_DREAM_MEMORY: ".2brain/memory:.agents/memory" });
+    const policy = loadPolicy(ws, { AGY_DREAM_MEMORY: `.2brain/memory${path.delimiter}.agents/memory` });
 
     const blocked = applyChanges({
       wsRoot: ws,
