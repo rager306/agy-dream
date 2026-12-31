@@ -189,14 +189,24 @@ function evaluateCompositeTrigger(summary, withinTimeGate, dataDir, policy) {
   return { trigger: newCheckpoints >= policy.minCheckpoints ? "checkpoints" : "", newCheckpoints };
 }
 
+function skipStop(reason) {
+  return { skip: { action: "skip", reason, output: {} } };
+}
+
+function readTranscriptPath(payload) {
+  return typeof payload?.transcriptPath === "string" ? payload.transcriptPath.trim() : "";
+}
+
+function isSubagentStop(payload, transcriptPath) {
+  return isSubagentPayload(payload) || (Boolean(transcriptPath) && isSubagentTranscript(transcriptPath));
+}
+
 function checkStopPayloadEligible(payload) {
-  if (isSubagentPayload(payload)) return { skip: { action: "skip", reason: "subagent", output: {} } };
-  const transcriptPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath.trim() : "";
-  if (transcriptPath && isSubagentTranscript(transcriptPath)) {
-    return { skip: { action: "skip", reason: "subagent", output: {} } };
-  }
+  if (payload?.fullyIdle === false) return skipStop("not_idle");
+  const transcriptPath = readTranscriptPath(payload);
+  if (isSubagentStop(payload, transcriptPath)) return skipStop("subagent");
   const wsRoot = resolveWorkspaceRoot(payload);
-  if (!wsRoot || !fs.existsSync(wsRoot)) return { skip: { action: "skip", reason: "no_workspace", output: {} } };
+  if (!wsRoot || !fs.existsSync(wsRoot)) return skipStop("no_workspace");
   return { skip: null, wsRoot, transcriptPath };
 }
 
@@ -455,7 +465,7 @@ async function readStdinPayloadAsync() {
 }
 
 export async function runCli(mode = process.argv[2] || "session-start") {
-  const stopWatchdog = installHookWatchdog(mode === "stop" ? 2_800 : 4_200);
+  const stopWatchdog = installHookWatchdog(mode === "stop" ? 4_000 : 4_500);
   try {
     const payload = await readStdinPayloadAsync();
     const res = mode === "stop" ? handleStop(payload) : await handleSessionStartAsync(payload);
