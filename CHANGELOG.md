@@ -2,6 +2,11 @@
 
 All notable changes to `agy-dream` are documented in this file.
 
+## [1.11.2] - 2026-12-31
+
+### Fixed
+- **Eliminated `Stop` hook 3s timeouts under load (`hooks.json`, `scripts/dream-hook.mjs`):** Raised `hooks.json` `SessionStart` (`5s -> 10s`) and `Stop` (`3s -> 10s`) timeouts while keeping internal JS watchdogs at `4.5s` / `4.0s`, and skipped `Stop` recording early when Antigravity explicitly sets `payload.fullyIdle === false`.
+
 ## [1.11.1] - 2026-12-30
 
 ### Fixed
